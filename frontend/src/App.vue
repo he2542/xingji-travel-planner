@@ -1,10 +1,15 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onBeforeUnmount, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { Compass, Plus, History, ArrowUpRight, Waypoints, PanelLeftClose, Menu } from 'lucide-vue-next'
 import { useTasks } from './stores/tasks'
 import { statusText } from './api/client'
 const tasks=useTasks(), route=useRoute(), open=ref(false), historyError=ref('')
+const navigationError=ref(false)
+const showNavigationError=()=>{navigationError.value=true}
+const reload=()=>window.location.reload()
+onMounted(()=>window.addEventListener('xingji:navigation-error',showNavigationError))
+onBeforeUnmount(()=>window.removeEventListener('xingji:navigation-error',showNavigationError))
 onMounted(()=>tasks.refresh().catch(()=>historyError.value='历史暂未连接'))
 </script>
 <template>
@@ -25,6 +30,6 @@ onMounted(()=>tasks.refresh().catch(()=>historyError.value='历史暂未连接')
       <button v-if="open" class="close-nav icon-button" aria-label="关闭导航" @click="open=false"><PanelLeftClose :size="20"/></button>
     </aside>
     <div v-if="open" class="nav-backdrop" @click="open=false"></div>
-    <main class="main"><header class="topbar"><span>工作空间 <span class="slash">/</span> {{route.params.id?'旅程协作':'新的可能'}}</span><div class="top-sign"><span class="small-dot"></span> 多 Agent 协作旅行工作台</div></header><RouterView/></main>
+    <main class="main"><header class="topbar"><span>工作空间 <span class="slash">/</span> {{route.params.id?'旅程协作':'新的可能'}}</span><div class="top-sign"><span class="small-dot"></span> 多 Agent 协作旅行工作台</div></header><div v-if="navigationError" class="error-banner" role="alert">页面资源加载中断，已保存的旅程仍可保留。<button class="text-button" @click="reload">重新加载页面</button></div><RouterView/></main>
   </div>
 </template>

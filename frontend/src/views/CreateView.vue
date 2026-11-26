@@ -3,6 +3,7 @@ import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ArrowUpRight, Sparkles, ArrowRight, MapPin, CalendarDays, Users, Wallet, Route, CloudSun, Check, ScanLine, ChevronRight, LoaderCircle } from 'lucide-vue-next'
 import { api } from '../api/client'
+import { isAssetError } from '../api/navigation'
 import type { TravelRequest, Task } from '../api/client'
 import { useTasks } from '../stores/tasks'
 const router=useRouter(), tasks=useTasks()
@@ -13,11 +14,11 @@ const ready=ref(false), busy=ref(false), parsing=ref(false), error=ref(''), mess
 let submissionKey=crypto.randomUUID(), previousPayload=''
 onMounted(async()=>{try{ready.value=(await api<{live_ready:boolean}>('/readiness')).live_ready}catch{error.value='服务暂未连接，请稍后重试'}})
 function toggle(s:string){form.interests ||= [];form.interests=form.interests.includes(s)?form.interests.filter(v=>v!==s):[...form.interests,s]}
-async function parse(){if(!parseText.value.trim())return;parsing.value=true;error.value='';try{const data=await api<{extracted:Partial<TravelRequest>,missing:string[],message:string}>('/requirements/parse',{method:'POST',body:JSON.stringify({message:parseText.value,mode:form.mode})});Object.assign(form,data.extracted);parseInfo.value=data.message+(data.missing.length?' 请补充：'+data.missing.join('、'):'')}catch(e){error.value=(e as Error).message}finally{parsing.value=false}}
+async function parse(){if(!parseText.value.trim())return;parsing.value=true;error.value='';try{const data=await api<{extracted:Partial<TravelRequest>,missing:string[],message:string}>('/requirements/parse',{method:'POST',body:JSON.stringify({message:parseText.value,mode:form.mode})});Object.assign(form,data.extracted);const names:Record<string,string>={destination:'目的地',start_date:'出发日期',end_date:'返回日期',group_size:'人数',budget_total:'总预算'};parseInfo.value=data.message+(data.missing.length?' 请补充：'+data.missing.map(k=>names[k]||'旅行信息').join('、'):'')}catch(e){error.value=(e as Error).message}finally{parsing.value=false}}
 async function submit(){
   error.value='';busy.value=true
   const payload=JSON.stringify(form);if(payload!==previousPayload){submissionKey=crypto.randomUUID();previousPayload=payload}
-  try{const task=await api<Task>('/tasks',{method:'POST',headers:{'Idempotency-Key':submissionKey},body:payload});await tasks.refresh();await router.push(`/tasks/${task.id}`)}catch(e){error.value=(e as Error).message}finally{busy.value=false}
+  try{const task=await api<Task>('/tasks',{method:'POST',headers:{'Idempotency-Key':submissionKey},body:payload});await tasks.refresh();await router.push(`/tasks/${task.id}`)}catch(e){error.value=isAssetError(e)?'任务已创建，但任务页面加载中断。正在恢复；也可从左侧旅程档案重新打开，无需再次生成。':(e as Error).message}finally{busy.value=false}
 }
 </script>
 <template>
