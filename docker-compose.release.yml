@@ -1,0 +1,9 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.offline
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.release

@@ -1,0 +1,25 @@
+# Local configuration and personal data
+.env
+.env.*
+!.env.example
+data/
+outputs/
+*.sqlite*
+*.db
+*.pem
+*.key
+
+# Dependencies, generated builds, and test artifacts
+.venv/
+node_modules/
+dist/
+wheels/
+__pycache__/
+.pytest_cache/
+test-results/
+playwright-report/
+*.py[cod]
+*.tsbuildinfo
+*.tar.gz
+*.log
+*.pid

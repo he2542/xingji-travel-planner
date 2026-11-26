@@ -1,0 +1,132 @@
+import json
+import sqlite3
+import uuid
+import hashlib
+from pathlib import Path
+from contextlib import contextmanager
+from .models import TravelRequest, TaskView, now
+
+
+class QueueFull(Exception):
+    pass
+
+
+class IdempotencyConflict(Exception):
+    pass
+
+
+class Store:
+    def __init__(self, path: str):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        with self.connection() as db:
+            db.executescript('''
+              PRAGMA journal_mode=WAL;
+              CREATE TABLE IF NOT EXISTS tasks(
+                id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL, request TEXT NOT NULL, result TEXT,
+                nodes TEXT NOT NULL DEFAULT '{}', sources TEXT NOT NULL DEFAULT '[]',
+                stats TEXT NOT NULL DEFAULT '{}', error TEXT, parent_id TEXT,
+                idem TEXT UNIQUE, request_hash TEXT NOT NULL);
+              CREATE TABLE IF NOT EXISTS events(
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,
+                node_id TEXT, attempt INTEGER NOT NULL, type TEXT NOT NULL,
+                timestamp TEXT NOT NULL, data TEXT NOT NULL,
+                FOREIGN KEY(task_id) REFERENCES tasks(id));
+              CREATE INDEX IF NOT EXISTS events_task_seq ON events(task_id,seq);
+              CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status,created_at);
+              PRAGMA user_version=1;
+            ''')
+
+    @contextmanager
+    def connection(self):
+        db = sqlite3.connect(self.path, timeout=5)
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
+        try:
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _event(self, db, task_id, event_type, data, node_id=None, attempt=1):
+        db.execute('INSERT INTO events(task_id,node_id,attempt,type,timestamp,data) VALUES(?,?,?,?,?,?)',
+                   (task_id, node_id, attempt, event_type, now(), json.dumps(data, ensure_ascii=False)))
+
+    def create(self, request: TravelRequest, key: str, limit: int, parent_id=None):
+        raw = request.model_dump_json()
+        fingerprint = hashlib.sha256(raw.encode()).hexdigest()
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT id,request_hash FROM tasks WHERE idem=?', (key,)).fetchone()
+            if row:
+                if row['request_hash'] != fingerprint:
+                    raise IdempotencyConflict()
+                return self.get(row['id'])
+            if db.execute("SELECT count(*) FROM tasks WHERE status='queued'").fetchone()[0] >= limit:
+                raise QueueFull()
+            task_id, timestamp = str(uuid.uuid4()), now()
+            db.execute('INSERT INTO tasks(id,status,created_at,updated_at,request,idem,request_hash,parent_id) VALUES(?,?,?,?,?,?,?,?)',
+                       (task_id, 'queued', timestamp, timestamp, raw, key, fingerprint, parent_id))
+            self._event(db, task_id, 'task_queued', {'status': 'queued'})
+        return self.get(task_id)
+
+    @staticmethod
+    def decode(row):
+        if not row:
+            raise KeyError('任务不存在')
+        d = dict(row)
+        for name in ('request', 'result', 'nodes', 'sources', 'stats'):
+            d[name] = json.loads(d[name]) if d[name] else None
+        return TaskView.model_validate(d)
+
+    def get(self, task_id):
+        with self.connection() as db:
+            return self.decode(db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone())
+
+    def listing(self, offset=0, limit=20):
+        with self.connection() as db:
+            total = db.execute('SELECT count(*) FROM tasks').fetchone()[0]
+            rows = db.execute('SELECT * FROM tasks ORDER BY created_at DESC LIMIT ? OFFSET ?', (limit, offset)).fetchall()
+        return {'items': [self.decode(r) for r in rows], 'total': total}
+
+    def events(self, task_id, after=0, limit=500):
+        with self.connection() as db:
+            rows = db.execute('SELECT * FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?', (task_id, after, limit)).fetchall()
+        return [{**dict(r), 'data': json.loads(r['data'])} for r in rows]
+
+    def emit(self, task_id, event_type, data, node_id=None, attempt=1, *, status=None,
+             result=None, sources=None, stats=None, error=None, node_patch=None):
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if not row:
+                raise KeyError(task_id)
+            nodes = json.loads(row['nodes'])
+            if node_id and node_patch is not None:
+                nodes[node_id] = {**nodes.get(node_id, {}), **node_patch, 'attempt': attempt}
+            db.execute('UPDATE tasks SET status=?,updated_at=?,result=?,nodes=?,sources=?,stats=?,error=? WHERE id=?',
+                       (status or row['status'], now(), json.dumps(result, ensure_ascii=False) if result is not None else row['result'],
+                        json.dumps(nodes, ensure_ascii=False), json.dumps(sources, ensure_ascii=False) if sources is not None else row['sources'],
+                        json.dumps(stats, ensure_ascii=False) if stats is not None else row['stats'], error if error is not None else row['error'], task_id))
+            self._event(db, task_id, event_type, data, node_id, attempt)
+
+    def next_queued(self):
+        with self.connection() as db:
+            row = db.execute("SELECT id FROM tasks WHERE status='queued' ORDER BY created_at LIMIT 1").fetchone()
+            return row['id'] if row else None
+
+    def recover(self):
+        with self.connection() as db:
+            rows = db.execute("SELECT id,nodes FROM tasks WHERE status='running'").fetchall()
+            for row in rows:
+                nodes = json.loads(row['nodes'])
+                for node in nodes.values():
+                    if node.get('status') == 'running':
+                        node.update(status='failed', error='服务重启导致任务中断')
+                db.execute("UPDATE tasks SET status='failed',error=?,nodes=?,updated_at=? WHERE id=?",
+                           ('服务重启导致任务中断，可手动重试', json.dumps(nodes, ensure_ascii=False), now(), row['id']))
+                self._event(db, row['id'], 'task_failed', {'status': 'failed', 'error': '服务重启导致任务中断'})
