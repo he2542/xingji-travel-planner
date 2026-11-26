@@ -115,6 +115,18 @@ class TaskPage(BaseModel):
     total: int
 
 
+class TaskSummary(BaseModel):
+    id: str
+    status: str
+    created_at: str
+    request: TravelRequest
+
+
+class TaskSummaryPage(BaseModel):
+    items: list[TaskSummary]
+    total: int
+
+
 class EventPage(BaseModel):
     items: list[Event]
     next_after: int

@@ -1,6 +1,7 @@
 import type { components } from './schema'
 export type TravelRequest = components['schemas']['TravelRequest']
 export type Task = components['schemas']['TaskView']
+export type TaskSummary = components['schemas']['TaskSummary']
 export type Event = components['schemas']['Event']
 export type WorkflowNode = components['schemas']['NodeDefinition']
 export const base = import.meta.env.BASE_URL + 'api/v1'

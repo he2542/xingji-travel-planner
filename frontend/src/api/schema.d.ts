@@ -356,6 +356,23 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** TaskSummary */
+        TaskSummary: {
+            /** Id */
+            id: string;
+            /** Status */
+            status: string;
+            /** Created At */
+            created_at: string;
+            request: components["schemas"]["TravelRequest"];
+        };
+        /** TaskSummaryPage */
+        TaskSummaryPage: {
+            /** Items */
+            items: components["schemas"]["TaskSummary"][];
+            /** Total */
+            total: number;
+        };
         /** TaskView */
         TaskView: {
             /** Id */
@@ -540,6 +557,7 @@ export interface operations {
             query?: {
                 offset?: number;
                 limit?: number;
+                summary?: boolean;
             };
             header?: never;
             path?: never;
@@ -553,7 +571,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TaskPage"];
+                    "application/json": components["schemas"]["TaskPage"] | components["schemas"]["TaskSummaryPage"];
                 };
             };
             /** @description Validation Error */

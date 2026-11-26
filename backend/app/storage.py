@@ -98,6 +98,12 @@ class Store:
             rows = db.execute('SELECT * FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?', (task_id, after, limit)).fetchall()
         return [{**dict(r), 'data': json.loads(r['data'])} for r in rows]
 
+    def summaries(self, offset=0, limit=20):
+        with self.connection() as db:
+            total=db.execute('SELECT count(*) FROM tasks').fetchone()[0]
+            rows=db.execute('SELECT id,status,created_at,request FROM tasks ORDER BY created_at DESC LIMIT ? OFFSET ?', (limit,offset)).fetchall()
+        return {'items':[{**dict(r),'request':json.loads(r['request'])} for r in rows], 'total':total}
+
     def emit(self, task_id, event_type, data, node_id=None, attempt=1, *, status=None,
              result=None, sources=None, stats=None, error=None, node_patch=None):
         with self.connection() as db:

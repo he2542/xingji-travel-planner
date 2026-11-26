@@ -56,6 +56,11 @@ def test_demo_end_to_end_and_replay_reads(settings):
         assert f'id: {cursor}\n' not in sse.text
         assert str(events[-1]['seq']) in sse.text
         assert c.get('/api/v1/tasks').json()['total'] == 1
+        assert 'result' in c.get('/api/v1/tasks').json()['items'][0]
+        summary=c.get('/api/v1/tasks?summary=true').json()
+        assert summary['items'][0]['id']==tid
+        assert summary['items'][0]['request']['destination']=='杭州'
+        assert 'nodes' not in summary['items'][0] and 'result' not in summary['items'][0]
         assert c.get(f'/api/v1/tasks/{tid}').json()['stats'] == task['stats']
         assert c.get(f'/api/v1/tasks/{tid}/nodes/itinerary').json()['node']['status'] == 'partial'
         assert c.get(f'/api/v1/tasks/{tid}/export').json()['plan']['total_cost'] == task['result']['total_cost']

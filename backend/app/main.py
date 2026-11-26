@@ -12,7 +12,7 @@ from .storage import Store, QueueFull, IdempotencyConflict
 from .service import TaskService
 from .workflow import NODES
 from .providers import Providers, ProviderError
-from .models import (TravelRequest, TaskView, TaskPage, EventPage, WorkflowView, ParseRequest,
+from .models import (TravelRequest, TaskView, TaskPage, TaskSummaryPage, EventPage, WorkflowView, ParseRequest,
                      ParseResponse, TERMINAL)
 
 
@@ -74,9 +74,9 @@ def create_app(settings: Settings | None = None):
             raise HTTPException(503, '模型尚未配置，请填写项目 .env 后重启服务')
         return service.create(request, idempotency_key)
 
-    @app.get('/api/v1/tasks', response_model=TaskPage)
-    async def listing(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
-        return store.listing(offset, limit)
+    @app.get('/api/v1/tasks', response_model=TaskPage | TaskSummaryPage)
+    async def listing(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), summary: bool = False):
+        return TaskSummaryPage.model_validate(store.summaries(offset,limit)) if summary else TaskPage.model_validate(store.listing(offset, limit))
 
     @app.get('/api/v1/tasks/{task_id}', response_model=TaskView)
     async def detail(task_id: uuid.UUID):
