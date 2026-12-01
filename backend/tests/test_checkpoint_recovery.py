@@ -194,7 +194,7 @@ def test_schema_upgrade_and_partial_upsert(settings):
         db.execute('PRAGMA user_version=1')
     store = Store(settings.database_path)
     with store.connection() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 2
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 3
     assert store.get(task.id).id == task.id and store.get_checkpoint(task.id) is None
     store.save_checkpoint(task.id, state={'outputs': {'brief': {'summary': 'saved'}}}, completed_nodes=['brief'])
     store.save_checkpoint(task.id, stats={'calls': 3})

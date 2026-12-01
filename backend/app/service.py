@@ -1,5 +1,8 @@
 import asyncio
 from .workflow import Workflow
+from .memory import extract_changes, merge_correction, affected_nodes
+from .models import TERMINAL
+from .storage import CorrectionConflict
 
 
 class TaskService:
@@ -37,5 +40,17 @@ class TaskService:
 
     def resume(self, task_id):
         task = self.store.resume(task_id)
+        self.wake.set()
+        return task
+
+    async def correct(self, task_id, correction):
+        task = self.store.get(task_id)
+        if task.status not in TERMINAL:
+            raise CorrectionConflict('只有已完成、部分完成或失败的任务可以更正')
+        memory = self.store.get_memory(task_id)
+        changes = await extract_changes(correction, task.request, self.settings)
+        request, memory = merge_correction(task.request, memory, changes)
+        task = self.store.apply_correction(task_id, request, memory, affected_nodes(set(changes)),
+                                           changes, correction.message)
         self.wake.set()
         return task

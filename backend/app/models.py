@@ -32,6 +32,38 @@ class TravelRequest(BaseModel):
         return self
 
 
+DayConstraint = dict[str, list[str]]
+
+
+class CorrectionRecord(BaseModel):
+    version: int
+    message: str
+    changes: dict
+    invalidated_nodes: list[str]
+    preserved_nodes: list[str]
+    created_at: str
+
+
+class TaskMemory(BaseModel):
+    version: int = 0
+    day_constraints: DayConstraint = Field(default_factory=dict)
+    avoid_preferences: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    history: list[CorrectionRecord] = Field(default_factory=list)
+
+
+class TaskCorrectionRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    message: str = Field(default='', max_length=2000)
+    patch: dict = Field(default_factory=dict)
+
+    @model_validator(mode='after')
+    def nonempty(self):
+        if not self.message and not self.patch:
+            raise ValueError('未识别出可应用的任务更正内容')
+        return self
+
+
 class Source(BaseModel):
     id: str
     title: str

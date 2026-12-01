@@ -8,12 +8,12 @@ from typing import Annotated
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse, Response, JSONResponse
 from .config import Settings
-from .storage import Store, QueueFull, IdempotencyConflict
+from .storage import Store, QueueFull, IdempotencyConflict, CorrectionConflict
 from .service import TaskService
 from .workflow import NODES
 from .providers import Providers, ProviderError
 from .models import (TravelRequest, TaskView, TaskPage, TaskSummaryPage, EventPage, WorkflowView, ParseRequest,
-                     ParseResponse, TERMINAL)
+                     ParseResponse, TERMINAL, TaskMemory, TaskCorrectionRequest)
 
 
 def create_app(settings: Settings | None = None):
@@ -102,6 +102,22 @@ def create_app(settings: Settings | None = None):
             return service.resume(old.id)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from None
+
+    @app.get('/api/v1/tasks/{task_id}/memory', response_model=TaskMemory)
+    async def memory(task_id: uuid.UUID):
+        store.get(str(task_id))
+        return store.get_memory(str(task_id))
+
+    @app.post('/api/v1/tasks/{task_id}/correct', response_model=TaskView, status_code=202)
+    async def correct(task_id: uuid.UUID, correction: TaskCorrectionRequest):
+        try:
+            return await service.correct(str(task_id), correction)
+        except CorrectionConflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        except ProviderError as exc:
+            raise HTTPException(502, str(exc)) from None
 
     @app.get('/api/v1/tasks/{task_id}/events', response_model=EventPage)
     async def events(task_id: uuid.UUID, after: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=1000)):

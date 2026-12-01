@@ -36,6 +36,7 @@ class State(TypedDict, total=False):
 class Workflow:
     def __init__(self, task_id, request: TravelRequest, store, settings):
         self.task_id, self.request, self.store, self.settings = task_id, request, store, settings
+        self.memory = self.store.get_memory(self.task_id)
         self.attempts = {}
         self.started = time.monotonic()
         self.completed_nodes = set()
@@ -99,9 +100,14 @@ class Workflow:
                       'duration': round(time.monotonic()-start, 3), 'finished_at': now()})
             raise
 
+    def memory_context(self):
+        return {'day_constraints': self.memory.day_constraints,
+                'avoid_preferences': self.memory.avoid_preferences,
+                'memory_version': self.memory.version}
+
     async def brief(self, state):
         return {'outputs': {'brief': {'summary': f'{self.request.destination}，{(self.request.end_date-self.request.start_date).days+1} 天，{self.request.group_size} 人，预算 ¥{self.request.budget_total:g}（全体总额）',
-                                     'preferences': self.request.model_dump(mode='json')}}}
+                                     'preferences': self.request.model_dump(mode='json'), **self.memory_context()}}}
 
     async def advisor(self, state):
         if self.request.mode == 'demo':
@@ -135,7 +141,7 @@ class Workflow:
                           suggestions=['住宿、餐饮和交通计入活动估算', '全部费用统一使用人民币'], warnings=['费用为演示估算'])
         else:
             result = await self.providers.model_with_tools('budget', '你是预算分析师。费用全部使用 CNY，统一为全体人数全行程总额。根据候选体验分配交通、住宿、餐饮、活动预算，保留弹性。可调用 check_budget_allocation 核对每日分配、总价和预算差额。区分估算与来源中的价格，不编造实时报价。',
-                                                 {'request': self.request.model_dump(mode='json'), 'outputs': state['outputs']}, Note,
+                                                 {'request': self.request.model_dump(mode='json'), **self.memory_context(), 'outputs': state['outputs']}, Note,
                                                  self.tools, ['check_budget_allocation'])
         return {'outputs': {'budget': result.model_dump(mode='json')}}
 
@@ -152,6 +158,11 @@ class Workflow:
                                    description='根据兴趣选择一个文化主题，示例费用包括餐饮与交通。', cost=costs[1]),
                           Activity(title='晚餐、休息与住宿（演示）', start='18:00', end='21:00',
                                    description='结束当日行程，示例费用包含全体人员的当晚住宿。', cost=costs[2])]
+            constraints = self.memory.day_constraints.get(str(self.request.start_date+timedelta(days=i)), [])
+            constraints = constraints + ['避开' + preference for preference in self.memory.avoid_preferences]
+            if any('室内' in text or ('户外' in text and any(w in text for w in ('不', '别', '避开'))) for text in constraints):
+                activities[0].title = f'{self.request.destination} · 室内文化场馆体验（演示）'
+                activities[0].description = '遵循用户更正：' + '；'.join(constraints)
             days.append(DayPlan(date=self.request.start_date+timedelta(days=i), title=f'第 {i+1} 天 · 慢下来探索', activities=activities, estimated_cost=daily))
         return PlanResult(summary=f'{self.request.destination}的 {count} 天协作规划演示。可点击行程追溯到编排节点，再回放完整过程。',
                           days=days, total_cost=round(daily*count, 2), local_tips=['每天留出弹性时间', '出发前核对场馆开放情况'],
@@ -162,7 +173,7 @@ class Workflow:
             result = self.demo_plan()
         else:
             result = await self.providers.model('itinerary', '你是行程编排师。完整覆盖用户旅行日期，每天活动按时间排序且不重叠，尊重饮食、活动强度、交通、住宿和特殊要求。活动 cost 为全体人员费用，包含餐饮交通住宿，每日 estimated_cost=当天活动 cost 之和，total_cost=每日之和，不超过总预算。source_ids 只能使用提供的来源，未知信息标明估算。',
-                                               {'request': self.request.model_dump(mode='json'), 'outputs': state['outputs'],
+                                               {'request': self.request.model_dump(mode='json'), **self.memory_context(), 'outputs': state['outputs'],
                                                 'sources': [s.model_dump(mode='json') for s in self.providers.sources]}, PlanResult)
         return {'result': result.model_dump(mode='json'), 'outputs': {'itinerary': result.model_dump(mode='json')}}
 
@@ -173,7 +184,7 @@ class Workflow:
 
     async def repair(self, state):
         result = await self.providers.model('repair', '修订旅行行程，仅修复给定规则错误，保留符合偏好的安排。返回完整结构化行程，所有费用为 CNY 全体总额。',
-                                            {'request': self.request.model_dump(mode='json'), 'plan': state['result'], 'errors': state['errors'],
+                                            {'request': self.request.model_dump(mode='json'), **self.memory_context(), 'plan': state['result'], 'errors': state['errors'],
                                              'sources': [s.model_dump(mode='json') for s in self.providers.sources]}, PlanResult)
         return {'result': result.model_dump(mode='json'), 'repaired': True, 'outputs': {'repair': result.model_dump(mode='json')}}
 

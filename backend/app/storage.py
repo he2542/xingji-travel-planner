@@ -4,7 +4,7 @@ import uuid
 import hashlib
 from pathlib import Path
 from contextlib import contextmanager
-from .models import TravelRequest, TaskView, now
+from .models import TravelRequest, TaskView, TaskMemory, CorrectionRecord, TERMINAL, now
 
 
 class QueueFull(Exception):
@@ -12,6 +12,10 @@ class QueueFull(Exception):
 
 
 class IdempotencyConflict(Exception):
+    pass
+
+
+class CorrectionConflict(Exception):
     pass
 
 
@@ -44,7 +48,12 @@ class Store:
                 stats TEXT NOT NULL DEFAULT '{}',
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY(task_id) REFERENCES tasks(id));
-              PRAGMA user_version=2;
+              CREATE TABLE IF NOT EXISTS task_memories(
+                task_id TEXT PRIMARY KEY,
+                memory TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(task_id) REFERENCES tasks(id));
+              PRAGMA user_version=3;
             ''')
 
     @contextmanager
@@ -159,6 +168,55 @@ class Store:
         for field in ('state', 'completed_nodes', 'sources', 'tool_cache', 'stats'):
             result[field] = json.loads(result[field])
         return result
+
+    def get_memory(self, task_id) -> TaskMemory:
+        with self.connection() as db:
+            row = db.execute('SELECT memory FROM task_memories WHERE task_id=?', (task_id,)).fetchone()
+        return TaskMemory.model_validate_json(row['memory']) if row else TaskMemory()
+
+    def apply_correction(self, task_id, new_request: TravelRequest, memory: TaskMemory,
+                         invalidated_nodes: list[str], changes: dict, message: str) -> TaskView:
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None:
+                raise KeyError(task_id)
+            if row['status'] not in TERMINAL:
+                raise CorrectionConflict('只有已完成、部分完成或失败的任务可以更正')
+            previous = db.execute('SELECT memory FROM task_memories WHERE task_id=?', (task_id,)).fetchone()
+            current = TaskMemory.model_validate_json(previous['memory']) if previous else TaskMemory()
+            if current.version != memory.version:
+                raise CorrectionConflict('任务记忆已更新，请基于最新任务重试')
+            invalid = set(invalidated_nodes) | {'validate'}
+            nodes = json.loads(row['nodes'])
+            preserved = [node for node in nodes if node not in invalid]
+            for node in invalid:
+                if node in nodes:
+                    nodes[node] = {'status': 'pending'}
+            updated_memory = memory.model_copy(deep=True)
+            updated_memory.version += 1
+            updated_memory.history.append(CorrectionRecord(
+                version=updated_memory.version, message=message, changes=changes,
+                invalidated_nodes=invalidated_nodes, preserved_nodes=preserved, created_at=now()))
+            raw, timestamp = new_request.model_dump_json(), now()
+            db.execute("UPDATE tasks SET request=?,request_hash=?,status='queued',error=NULL,"
+                       "result=NULL,nodes=?,updated_at=? WHERE id=?",
+                       (raw, hashlib.sha256(raw.encode()).hexdigest(), json.dumps(nodes, ensure_ascii=False), timestamp, task_id))
+            db.execute('INSERT INTO task_memories(task_id,memory,updated_at) VALUES(?,?,?) '
+                       'ON CONFLICT(task_id) DO UPDATE SET memory=excluded.memory,updated_at=excluded.updated_at',
+                       (task_id, updated_memory.model_dump_json(), timestamp))
+            cp = db.execute('SELECT * FROM checkpoints WHERE task_id=?', (task_id,)).fetchone()
+            if cp:
+                state = json.loads(cp['state'])
+                state['outputs'] = {k: v for k, v in state.get('outputs', {}).items() if k not in invalid}
+                if invalid & {'itinerary', 'repair'}:
+                    state.pop('result', None)
+                    state.pop('errors', None)
+                    state.update(repaired=False, checks=0)
+                self._save_checkpoint(db, task_id, state=state,
+                                      completed_nodes=[n for n in json.loads(cp['completed_nodes']) if n not in invalid])
+            self._event(db, task_id, 'memory_updated', updated_memory.history[-1].model_dump(mode='json'))
+        return self.get(task_id)
 
     def resume(self, task_id):
         with self.connection() as db:
