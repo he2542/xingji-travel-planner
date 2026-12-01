@@ -6,6 +6,7 @@ from typing import TypedDict, Annotated
 from langgraph.graph import StateGraph, START, END
 from .models import TravelRequest, Note, PlanResult, DayPlan, Activity, validate_plan, now
 from .providers import Providers, ProviderError
+from .tools import ToolRegistry
 
 
 NODES = [
@@ -37,6 +38,7 @@ class Workflow:
         self.attempts = {}
         self.started = time.monotonic()
         self.providers = Providers(settings, request.mode == 'demo', self.emit)
+        self.tools = ToolRegistry(self.providers)
 
     def emit(self, kind, data, node=None, **kwargs):
         if hasattr(self, 'providers'):
@@ -78,12 +80,12 @@ class Workflow:
                         suggestions=['上午安排户外慢行，下午保留文化体验', '预留休息时间与跨区域交通时间'],
                         warnings=['演示样例用于体验协作流程，地点、费用均为示意'])
         else:
-            sources = await self.providers.search('advisor', self.request.destination + ' 旅行 景点 当地文化 ' + ' '.join(self.request.interests))
-            note = await self.providers.model('advisor', '你是旅行顾问。根据用户全部偏好与检索资料给出候选体验和当地注意事项。资料不足要标记，不编造价格和营业时间。source_ids 只可使用提供的资料 ID。',
-                                               {'request': self.request.model_dump(mode='json'), 'sources': sources}, Note)
+            note = await self.providers.model_with_tools('advisor', '你是旅行顾问。根据目的地、兴趣、日期自主选择工具和检索词，获取候选体验和当地注意事项。按需查询天气。资料不足要标记，不编造价格和营业时间。source_ids 只可使用工具返回的资料 ID。',
+                                               {'request': self.request.model_dump(mode='json')}, Note,
+                                               self.tools, ['search_travel_info', 'get_weather_forecast'])
             known = {s.id for s in self.providers.sources}
             note.source_ids = [s for s in note.source_ids if s in known]
-            if not sources:
+            if not any(s.kind == 'search' for s in self.providers.sources):
                 note.warnings.append('没有取得在线检索资料，建议待核对')
         return {'outputs': {'advisor': note.model_dump(mode='json')}}
 
@@ -102,8 +104,9 @@ class Workflow:
             result = Note(summary=f'预算口径为 {self.request.group_size} 人全程总额 ¥{self.request.budget_total:g}，演示行程使用约 80%，保留弹性。',
                           suggestions=['住宿、餐饮和交通计入活动估算', '全部费用统一使用人民币'], warnings=['费用为演示估算'])
         else:
-            result = await self.providers.model('budget', '你是预算分析师。费用全部使用 CNY，统一为全体人数全行程总额。根据候选体验分配交通、住宿、餐饮、活动预算，保留弹性。区分估算与来源中的价格，不编造实时报价。',
-                                                 {'request': self.request.model_dump(mode='json'), 'outputs': state['outputs']}, Note)
+            result = await self.providers.model_with_tools('budget', '你是预算分析师。费用全部使用 CNY，统一为全体人数全行程总额。根据候选体验分配交通、住宿、餐饮、活动预算，保留弹性。可调用 check_budget_allocation 核对每日分配、总价和预算差额。区分估算与来源中的价格，不编造实时报价。',
+                                                 {'request': self.request.model_dump(mode='json'), 'outputs': state['outputs']}, Note,
+                                                 self.tools, ['check_budget_allocation'])
         return {'outputs': {'budget': result.model_dump(mode='json')}}
 
     def demo_plan(self):

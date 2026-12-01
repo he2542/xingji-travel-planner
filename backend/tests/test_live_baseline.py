@@ -78,6 +78,15 @@ def offline_http(monkeypatch):
             scenario = scenario[request_data['destination']]
         if scenario == 'auth_error':
             return httpx.Response(401, json={'error': SECRET})
+        if ('search_travel_info' in {t['function']['name'] for t in body.get('tools', [])}
+                and not any(m['role'] == 'tool' for m in body['messages'])):
+            response = {'choices': [{'message': {'role': 'assistant', 'content': None, 'tool_calls': [
+                {'id': 'search-1', 'type': 'function', 'function': {'name': 'search_travel_info',
+                 'arguments': json.dumps({'query': request_data['destination'] + ' 旅行文化'})}}
+            ]}}]}
+            if scenario != 'unknown_usage':
+                response['usage'] = {'prompt_tokens': 10, 'completion_tokens': 5}
+            return httpx.Response(200, json=response)
         is_repair = 'plan' in context
         is_plan = is_repair or ('outputs' in context and 'sources' in context)
         if is_plan:
@@ -156,14 +165,14 @@ def test_demo_cli_end_to_end_and_isolated_rerun(tmp_path, settings, monkeypatch,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('scenario,status,valid,repaired,tool_errors,calls', [
-    ('success', 'completed', True, False, 0, 3),
-    ('partial', 'partial', True, False, 0, 3),
-    ('tool_error', 'partial', True, False, 2, 3),
-    ('invalid', 'failed', False, True, 0, 4),
-    ('repair', 'completed', True, True, 0, 4),
-    ('repair_error', 'failed', False, True, 0, 4),
+        ('success', 'completed', True, False, 0, 4),
+        ('partial', 'partial', True, False, 0, 4),
+        ('tool_error', 'partial', True, False, 2, 4),
+        ('invalid', 'failed', False, True, 0, 5),
+        ('repair', 'completed', True, True, 0, 5),
+        ('repair_error', 'failed', False, True, 0, 5),
     ('auth_error', 'failed', False, False, 0, 1),
-    ('unknown_usage', 'completed', True, False, 0, 3),
+        ('unknown_usage', 'completed', True, False, 0, 4),
 ])
 async def test_live_statistics(tmp_path, settings, offline_http, scenario, status, valid, repaired,
                                tool_errors, calls):
@@ -181,7 +190,8 @@ async def test_live_statistics(tmp_path, settings, offline_http, scenario, statu
     assert sum(summary[s] for s in ('completed', 'partial', 'failed')) == 1
     assert summary['valid_plans'] == int(valid) and summary['repair_count'] == int(repaired)
     assert case['stats']['model_calls'] == summary['total_model_calls'] == calls
-    assert case['stats']['search_calls'] == summary['total_search_calls'] == 1
+    assert case['stats']['search_calls'] == summary['total_search_calls'] == int(scenario != 'auth_error')
+    assert case['stats']['tool_calls'] == int(scenario != 'auth_error')
     known_usage = scenario != 'unknown_usage'
     successful_calls = 0 if scenario == 'auth_error' else calls - (scenario == 'repair_error')
     assert summary['total_input_tokens'] == (successful_calls * 10 if known_usage else None)
@@ -223,8 +233,8 @@ async def test_mixed_live_summary_and_serial_execution(tmp_path, settings, offli
     assert (summary['completed'], summary['partial'], summary['failed']) == (1, 1, 1)
     assert summary['total'] == 3 and summary['valid_plans'] == 2
     assert summary['repair_count'] == 1 and summary['tool_errors'] == 0
-    assert summary['total_model_calls'] == 10 and summary['total_search_calls'] == 3
-    assert summary['total_input_tokens'] == 100 and summary['total_output_tokens'] == 50
+    assert summary['total_model_calls'] == 13 and summary['total_search_calls'] == 3
+    assert summary['total_input_tokens'] == 130 and summary['total_output_tokens'] == 65
     assert summary['avg_duration_sec'] == round(sum(c['duration_sec'] for c in report['cases']) / 3, 3)
 
 

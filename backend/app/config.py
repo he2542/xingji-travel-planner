@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     database_path: str = str(ROOT / 'data/travel.sqlite3')
     task_timeout: float = 600
     model_timeout: float = 60
+    tool_timeout: float = 15
     queue_limit: int = 10
     root_path: str = ''
     allowed_origins: str = 'http://127.0.0.1:5173,http://localhost:5173'
