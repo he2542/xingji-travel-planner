@@ -91,6 +91,18 @@ def create_app(settings: Settings | None = None):
             raise HTTPException(503, '模型尚未配置')
         return service.create(old.request, 'retry:' + str(task_id) + ':' + idempotency_key, old.id)
 
+    @app.post('/api/v1/tasks/{task_id}/resume', response_model=TaskView, status_code=202)
+    async def resume(task_id: uuid.UUID):
+        old = store.get(str(task_id))
+        if old.status != 'failed' or store.get_checkpoint(old.id) is None:
+            raise HTTPException(409, '只有存在检查点的失败任务可以断点恢复')
+        if old.request.mode == 'live' and not settings.ready:
+            raise HTTPException(503, '模型尚未配置')
+        try:
+            return service.resume(old.id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+
     @app.get('/api/v1/tasks/{task_id}/events', response_model=EventPage)
     async def events(task_id: uuid.UUID, after: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=1000)):
         store.get(str(task_id))

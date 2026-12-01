@@ -34,3 +34,8 @@ class TaskService:
         task = self.store.create(request, key, self.settings.queue_limit, parent_id)
         self.wake.set()
         return task
+
+    def resume(self, task_id):
+        task = self.store.resume(task_id)
+        self.wake.set()
+        return task

@@ -35,7 +35,16 @@ class Store:
                 FOREIGN KEY(task_id) REFERENCES tasks(id));
               CREATE INDEX IF NOT EXISTS events_task_seq ON events(task_id,seq);
               CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status,created_at);
-              PRAGMA user_version=1;
+              CREATE TABLE IF NOT EXISTS checkpoints(
+                task_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL DEFAULT '{}',
+                completed_nodes TEXT NOT NULL DEFAULT '[]',
+                sources TEXT NOT NULL DEFAULT '[]',
+                tool_cache TEXT NOT NULL DEFAULT '{}',
+                stats TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(task_id) REFERENCES tasks(id));
+              PRAGMA user_version=2;
             ''')
 
     @contextmanager
@@ -105,7 +114,7 @@ class Store:
         return {'items':[{**dict(r),'request':json.loads(r['request'])} for r in rows], 'total':total}
 
     def emit(self, task_id, event_type, data, node_id=None, attempt=1, *, status=None,
-             result=None, sources=None, stats=None, error=None, node_patch=None):
+             result=None, sources=None, stats=None, error=None, node_patch=None, checkpoint: dict | None = None):
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
@@ -119,6 +128,51 @@ class Store:
                         json.dumps(nodes, ensure_ascii=False), json.dumps(sources, ensure_ascii=False) if sources is not None else row['sources'],
                         json.dumps(stats, ensure_ascii=False) if stats is not None else row['stats'], error if error is not None else row['error'], task_id))
             self._event(db, task_id, event_type, data, node_id, attempt)
+            if checkpoint is not None:
+                self._save_checkpoint(db, task_id, **checkpoint)
+
+    def _save_checkpoint(self, db, task_id, *, state=None, completed_nodes=None,
+                         sources=None, tool_cache=None, stats=None):
+        fields = {k: json.dumps(v, ensure_ascii=False) for k, v in
+                  dict(state=state, completed_nodes=completed_nodes, sources=sources,
+                       tool_cache=tool_cache, stats=stats).items() if v is not None}
+        fields['updated_at'] = now()
+        columns = ','.join(fields)
+        placeholders = ','.join('?' for _ in fields)
+        updates = ','.join(f'{key}=excluded.{key}' for key in fields)
+        db.execute(f'INSERT INTO checkpoints(task_id,{columns}) VALUES(?,{placeholders}) '
+                   f'ON CONFLICT(task_id) DO UPDATE SET {updates}', (task_id, *fields.values()))
+
+    def save_checkpoint(self, task_id, *, state=None, completed_nodes=None, sources=None,
+                        tool_cache=None, stats=None):
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._save_checkpoint(db, task_id, state=state, completed_nodes=completed_nodes,
+                                  sources=sources, tool_cache=tool_cache, stats=stats)
+
+    def get_checkpoint(self, task_id) -> dict | None:
+        with self.connection() as db:
+            row = db.execute('SELECT * FROM checkpoints WHERE task_id=?', (task_id,)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        for field in ('state', 'completed_nodes', 'sources', 'tool_cache', 'stats'):
+            result[field] = json.loads(result[field])
+        return result
+
+    def resume(self, task_id):
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if row is None:
+                raise KeyError(task_id)
+            if row['status'] != 'failed':
+                raise ValueError('只有失败任务可以断点恢复')
+            if not db.execute('SELECT 1 FROM checkpoints WHERE task_id=?', (task_id,)).fetchone():
+                raise ValueError('任务没有检查点')
+            db.execute("UPDATE tasks SET status='queued',error=NULL,updated_at=? WHERE id=?", (now(), task_id))
+            self._event(db, task_id, 'task_resumed_queued', {'status': 'queued'})
+        return self.get(task_id)
 
     def next_queued(self):
         with self.connection() as db:
@@ -127,9 +181,20 @@ class Store:
 
     def recover(self):
         with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
             rows = db.execute("SELECT id,nodes FROM tasks WHERE status='running'").fetchall()
             for row in rows:
                 nodes = json.loads(row['nodes'])
+                cp = db.execute('SELECT completed_nodes,tool_cache FROM checkpoints WHERE task_id=?', (row['id'],)).fetchone()
+                if cp and (json.loads(cp['completed_nodes']) or json.loads(cp['tool_cache'])):
+                    for node in nodes.values():
+                        if node.get('status') == 'running':
+                            node.update(status='interrupted')
+                    db.execute("UPDATE tasks SET status='queued',error=NULL,nodes=?,updated_at=? WHERE id=?",
+                               (json.dumps(nodes, ensure_ascii=False), now(), row['id']))
+                    self._event(db, row['id'], 'task_recovered',
+                                {'status': 'queued', 'completed_nodes': json.loads(cp['completed_nodes'])})
+                    continue
                 for node in nodes.values():
                     if node.get('status') == 'running':
                         node.update(status='failed', error='服务重启导致任务中断')

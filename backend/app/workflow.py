@@ -1,6 +1,7 @@
 import asyncio
 import time
 import operator
+from copy import deepcopy
 from datetime import timedelta
 from typing import TypedDict, Annotated
 from langgraph.graph import StateGraph, START, END
@@ -37,15 +38,35 @@ class Workflow:
         self.task_id, self.request, self.store, self.settings = task_id, request, store, settings
         self.attempts = {}
         self.started = time.monotonic()
+        self.completed_nodes = set()
+        self.checkpoint_state = {'outputs': {}, 'repaired': False, 'checks': 0}
         self.providers = Providers(settings, request.mode == 'demo', self.emit)
         self.tools = ToolRegistry(self.providers)
 
     def emit(self, kind, data, node=None, **kwargs):
         if hasattr(self, 'providers'):
             data = self.providers.clean(data)
+            if kind == 'tool_completed':
+                kwargs.update(checkpoint=self.checkpoint(), sources=self.providers.export_snapshot()['sources'],
+                              stats=self.providers.stats())
         self.store.emit(self.task_id, kind, data, node, self.attempts.get(node, 1), **kwargs)
 
+    def checkpoint(self):
+        snapshot = self.providers.export_snapshot()
+        return {'state': self.providers.clean(self.checkpoint_state),
+                'completed_nodes': sorted(self.completed_nodes), 'sources': snapshot['sources'],
+                'tool_cache': {k: snapshot[k] for k in ('search_cache', 'weather_cache') if snapshot[k]},
+                'stats': snapshot['stats']}
+
     async def node(self, name, action, state):
+        if name != 'validate' and name in self.completed_nodes:
+            self.emit('node_skipped', {'completed_nodes': sorted(self.completed_nodes)}, name)
+            update = {'outputs': {name: deepcopy(self.checkpoint_state['outputs'][name])}}
+            if name in ('itinerary', 'repair'):
+                update['result'] = deepcopy(self.checkpoint_state['result'])
+            if name == 'repair':
+                update['repaired'] = True
+            return update
         self.attempts[name] = self.attempts.get(name, 0) + 1
         start = time.monotonic()
         input_summary = {'destination': self.request.destination, 'date_range': f'{self.request.start_date} — {self.request.end_date}',
@@ -60,10 +81,19 @@ class Workflow:
             warnings = output.get('warnings', []) if isinstance(output, dict) else []
             state_name = 'partial' if warnings or update.get('errors') else 'completed'
             duration = round(time.monotonic() - start, 3)
+            # Merge into the shared snapshot: advisor/weather receive sibling-free graph states.
+            self.checkpoint_state.update({k: deepcopy(v) for k, v in update.items() if k != 'outputs'})
+            self.checkpoint_state['outputs'].update(deepcopy(update.get('outputs', {})))
+            if name != 'validate':
+                self.completed_nodes.add(name)
             self.emit('node_completed', {'output': output, 'duration': duration, 'status': state_name}, name,
-                      node_patch={'status': state_name, 'output': output, 'duration': duration, 'finished_at': now()})
+                      node_patch={'status': state_name, 'output': output, 'duration': duration, 'finished_at': now()},
+                      checkpoint=self.checkpoint(), sources=self.providers.export_snapshot()['sources'],
+                      stats=self.providers.stats())
             return update
         except BaseException as e:
+            if isinstance(e, asyncio.CancelledError) and self.store.get_checkpoint(self.task_id):
+                raise
             message = str(e) if isinstance(e, ProviderError) else ('任务已停止' if isinstance(e, asyncio.CancelledError) else '节点执行失败，请查看服务日志或重试')
             self.emit('node_failed', {'error': message}, name, node_patch={'status': 'failed', 'error': message,
                       'duration': round(time.monotonic()-start, 3), 'finished_at': now()})
@@ -167,10 +197,17 @@ class Workflow:
         return graph.compile()
 
     async def run(self):
+        checkpoint = self.store.get_checkpoint(self.task_id)
+        if checkpoint:
+            self.providers.restore_snapshot({**checkpoint['tool_cache'], 'sources': checkpoint['sources'],
+                                             'stats': checkpoint['stats']})
+            self.checkpoint_state.update(deepcopy(checkpoint['state']))
+            self.completed_nodes = set(checkpoint['completed_nodes'])
+            self.emit('task_resumed', {'completed_nodes': sorted(self.completed_nodes)})
         self.emit('task_started', {'status': 'running'}, status='running')
         try:
             async with asyncio.timeout(self.settings.task_timeout):
-                final = await self.graph().ainvoke({'outputs': {}, 'repaired': False, 'checks': 0}, {'recursion_limit': 20, 'max_concurrency': 2})
+                final = await self.graph().ainvoke(deepcopy(self.checkpoint_state), {'recursion_limit': 20, 'max_concurrency': 2})
                 if final['errors']:
                     raise ProviderError('行程校验未通过：' + '；'.join(final['errors']))
                 warnings = [w for o in final['outputs'].values() for w in o.get('warnings', [])]
@@ -182,7 +219,8 @@ class Workflow:
                           sources=self.providers.clean([s.model_dump(mode='json') for s in self.providers.sources]),
                           stats={**self.providers.stats(), 'duration': round(time.monotonic()-self.started, 3)})
         except asyncio.CancelledError:
-            self.fail('服务停止导致任务中断，可手动重试')
+            if not self.store.get_checkpoint(self.task_id):
+                self.fail('服务停止导致任务中断，可手动重试')
             raise
         except TimeoutError:
             self.fail('任务执行达到总时限，已停止等待；可手动重试')

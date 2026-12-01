@@ -2,7 +2,7 @@ import asyncio
 import json
 from copy import deepcopy
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from urllib.parse import urlparse, parse_qs, unquote
 import httpx
 from bs4 import BeautifulSoup
@@ -39,6 +39,24 @@ class Providers:
                 'tool_calls': self.tool_calls,
                 'input_tokens': self.input_tokens if self.usage_known and self.calls else None,
                 'output_tokens': self.output_tokens if self.usage_known and self.calls else None}
+
+    def export_snapshot(self) -> dict:
+        return self.clean({'sources': [s.model_dump(mode='json') for s in self.sources],
+                          'search_cache': self.cache,
+                          'weather_cache': {'|'.join(map(str, key)): value for key, value in self.weather_cache.items()},
+                          'stats': {key: getattr(self, key) for key in
+                                    ('calls', 'searches', 'tool_calls', 'input_tokens', 'output_tokens', 'usage_known')}})
+
+    def restore_snapshot(self, snapshot: dict):
+        self.sources = [Source.model_validate(s) for s in snapshot.get('sources', [])]
+        self.cache = deepcopy(snapshot.get('search_cache', {}))
+        self.weather_cache = {}
+        for key, value in snapshot.get('weather_cache', {}).items():
+            dest, start, end = key.rsplit('|', 2)
+            self.weather_cache[(dest, date.fromisoformat(start), date.fromisoformat(end))] = deepcopy(value)
+        for key in ('calls', 'searches', 'tool_calls', 'input_tokens', 'output_tokens', 'usage_known'):
+            if key in snapshot.get('stats', {}):
+                setattr(self, key, snapshot['stats'][key])
 
     async def model(self, node: str, instruction: str, context: dict, schema: type[BaseModel]):
         body = self._model_body(instruction, context, schema)
@@ -180,6 +198,9 @@ class Providers:
                 return deepcopy(self.weather_cache[key])
             result = await self._fetch_weather(destination, start, end)
             self.weather_cache[key] = result
+            if result['source_ids']:
+                self.emit('tool_completed', {'tool': 'weather', 'count': len(result['days']),
+                          'sources': [s.model_dump(mode='json') for s in self.sources if s.id in result['source_ids']]}, 'weather')
             return deepcopy(result)
 
     async def _fetch_weather(self, destination, start, end):
@@ -203,7 +224,6 @@ class Providers:
             source = Source(id='weather-' + uuid.uuid4().hex[:8], title='Open-Meteo 目的地天气预报',
                             url=str(r.url), fetched_at=now(), kind='weather')
             self.sources.append(source)
-            self.emit('tool_completed', {'tool': 'weather', 'count': len(days), 'sources': [source.model_dump(mode='json')]}, node)
             return {'days': days, 'source_ids': [source.id],
                     'warnings': [] if len(days) == (end-start).days+1 else ['旅行日期超出可用预报范围，部分日期没有天气预报']}
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
