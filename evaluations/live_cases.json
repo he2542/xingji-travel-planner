@@ -1,0 +1,43 @@
+[
+  {
+    "id": "hangzhou-2d",
+    "request": {
+      "destination": "杭州",
+      "start_date": "2026-12-05",
+      "end_date": "2026-12-06",
+      "group_size": 2,
+      "budget_total": 2500,
+      "currency": "CNY",
+      "interests": ["文化", "美食"],
+      "activity_level": "轻松"
+    }
+  },
+  {
+    "id": "chengdu-3d",
+    "request": {
+      "destination": "成都",
+      "start_date": "2026-12-06",
+      "end_date": "2026-12-08",
+      "group_size": 2,
+      "budget_total": 3500,
+      "currency": "CNY",
+      "interests": ["美食", "自然"],
+      "activity_level": "适中",
+      "dietary_restrictions": "不吃辣",
+      "special_requirements": "第二天下午安排室内文化场所"
+    }
+  },
+  {
+    "id": "beijing-tight-2d",
+    "request": {
+      "destination": "北京",
+      "start_date": "2026-12-07",
+      "end_date": "2026-12-08",
+      "group_size": 3,
+      "budget_total": 1800,
+      "currency": "CNY",
+      "interests": ["文化", "历史"],
+      "activity_level": "紧凑"
+    }
+  }
+]
