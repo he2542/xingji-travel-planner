@@ -79,9 +79,9 @@ def test_live_consecutive_corrections(settings, network, monkeypatch):
     assert memory['history'][0]['changes'] == {'group_size': 3}
     assert memory['history'][1]['preserved_nodes'] == ['advisor', 'weather', 'budget']
     context = [c for c in contexts if 'sources' in c][-1]
-    assert context['memory_version'] == 2
-    assert '户外' in context['day_constraints']['2026-12-11'][0]
-    assert context['request']['group_size'] == 3
+    assert context['constraints']['memory']['version'] == 2
+    assert '户外' in context['constraints']['memory']['day_constraints']['2026-12-11'][0]
+    assert context['constraints']['group_size'] == 3
     assert len([e for e in store.events(task.id) if e['type'] == 'memory_updated']) == 2
     assert Store(settings.database_path).get_memory(task.id).version == 2
 

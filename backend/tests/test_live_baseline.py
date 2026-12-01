@@ -73,7 +73,7 @@ def offline_http(monkeypatch):
         assert request.headers['Authorization'] == 'Bearer ' + SECRET
         body = json.loads(request.content)
         context = json.loads(body['messages'][1]['content'])
-        request_data = context['request']
+        request_data = context['constraints']
         if isinstance(scenario, dict):
             scenario = scenario[request_data['destination']]
         if scenario == 'auth_error':
@@ -88,7 +88,7 @@ def offline_http(monkeypatch):
                 response['usage'] = {'prompt_tokens': 10, 'completion_tokens': 5}
             return httpx.Response(200, json=response)
         is_repair = 'plan' in context
-        is_plan = is_repair or ('outputs' in context and 'sources' in context)
+        is_plan = 'sources' in context
         if is_plan:
             result = plan_for(request_data)
             if scenario in ('invalid', 'repair', 'repair_error') and not is_repair:

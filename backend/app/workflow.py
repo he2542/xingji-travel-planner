@@ -8,6 +8,8 @@ from langgraph.graph import StateGraph, START, END
 from .models import TravelRequest, Note, PlanResult, DayPlan, Activity, validate_plan, now
 from .providers import Providers, ProviderError
 from .tools import ToolRegistry
+from .context import (build_advisor_context, build_budget_context,
+                      build_itinerary_context, build_repair_context)
 
 
 NODES = [
@@ -105,6 +107,12 @@ class Workflow:
                 'avoid_preferences': self.memory.avoid_preferences,
                 'memory_version': self.memory.version}
 
+    def select_context(self, node, built):
+        context, metrics = built
+        self.emit('context_selected', {k: metrics[k] for k in
+                  ('raw_chars', 'selected_chars', 'saved_ratio')}, node)
+        return context
+
     async def brief(self, state):
         return {'outputs': {'brief': {'summary': f'{self.request.destination}，{(self.request.end_date-self.request.start_date).days+1} 天，{self.request.group_size} 人，预算 ¥{self.request.budget_total:g}（全体总额）',
                                      'preferences': self.request.model_dump(mode='json'), **self.memory_context()}}}
@@ -117,7 +125,7 @@ class Workflow:
                         warnings=['演示样例用于体验协作流程，地点、费用均为示意'])
         else:
             note = await self.providers.model_with_tools('advisor', '你是旅行顾问。根据目的地、兴趣、日期自主选择工具和检索词，获取候选体验和当地注意事项。按需查询天气。资料不足要标记，不编造价格和营业时间。source_ids 只可使用工具返回的资料 ID。',
-                                               {'request': self.request.model_dump(mode='json')}, Note,
+                                               self.select_context('advisor', build_advisor_context(self.request, self.memory)), Note,
                                                self.tools, ['search_travel_info', 'get_weather_forecast'])
             known = {s.id for s in self.providers.sources}
             note.source_ids = [s for s in note.source_ids if s in known]
@@ -141,7 +149,7 @@ class Workflow:
                           suggestions=['住宿、餐饮和交通计入活动估算', '全部费用统一使用人民币'], warnings=['费用为演示估算'])
         else:
             result = await self.providers.model_with_tools('budget', '你是预算分析师。费用全部使用 CNY，统一为全体人数全行程总额。根据候选体验分配交通、住宿、餐饮、活动预算，保留弹性。可调用 check_budget_allocation 核对每日分配、总价和预算差额。区分估算与来源中的价格，不编造实时报价。',
-                                                 {'request': self.request.model_dump(mode='json'), **self.memory_context(), 'outputs': state['outputs']}, Note,
+                                                 self.select_context('budget', build_budget_context(self.request, self.memory, state['outputs'])), Note,
                                                  self.tools, ['check_budget_allocation'])
         return {'outputs': {'budget': result.model_dump(mode='json')}}
 
@@ -173,8 +181,8 @@ class Workflow:
             result = self.demo_plan()
         else:
             result = await self.providers.model('itinerary', '你是行程编排师。完整覆盖用户旅行日期，每天活动按时间排序且不重叠，尊重饮食、活动强度、交通、住宿和特殊要求。活动 cost 为全体人员费用，包含餐饮交通住宿，每日 estimated_cost=当天活动 cost 之和，total_cost=每日之和，不超过总预算。source_ids 只能使用提供的来源，未知信息标明估算。',
-                                               {'request': self.request.model_dump(mode='json'), **self.memory_context(), 'outputs': state['outputs'],
-                                                'sources': [s.model_dump(mode='json') for s in self.providers.sources]}, PlanResult)
+                                               self.select_context('itinerary', build_itinerary_context(
+                                                   self.request, self.memory, state['outputs'], self.providers.sources)), PlanResult)
         return {'result': result.model_dump(mode='json'), 'outputs': {'itinerary': result.model_dump(mode='json')}}
 
     async def validate(self, state):
@@ -184,8 +192,8 @@ class Workflow:
 
     async def repair(self, state):
         result = await self.providers.model('repair', '修订旅行行程，仅修复给定规则错误，保留符合偏好的安排。返回完整结构化行程，所有费用为 CNY 全体总额。',
-                                            {'request': self.request.model_dump(mode='json'), **self.memory_context(), 'plan': state['result'], 'errors': state['errors'],
-                                             'sources': [s.model_dump(mode='json') for s in self.providers.sources]}, PlanResult)
+                                            self.select_context('repair', build_repair_context(
+                                                self.request, self.memory, state['result'], state['errors'], self.providers.sources)), PlanResult)
         return {'result': result.model_dump(mode='json'), 'repaired': True, 'outputs': {'repair': result.model_dump(mode='json')}}
 
     def graph(self):
