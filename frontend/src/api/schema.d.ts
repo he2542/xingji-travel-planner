@@ -107,6 +107,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/tasks/{task_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resume */
+        post: operations["resume_api_v1_tasks__task_id__resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tasks/{task_id}/memory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Memory */
+        get: operations["memory_api_v1_tasks__task_id__memory_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tasks/{task_id}/correct": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Correct */
+        post: operations["correct_api_v1_tasks__task_id__correct_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tasks/{task_id}/events": {
         parameters: {
             query?: never;
@@ -216,6 +267,23 @@ export interface components {
             cost: number;
             /** Source Ids */
             source_ids?: string[];
+        };
+        /** CorrectionRecord */
+        CorrectionRecord: {
+            /** Version */
+            version: number;
+            /** Message */
+            message: string;
+            /** Changes */
+            changes: {
+                [key: string]: unknown;
+            };
+            /** Invalidated Nodes */
+            invalidated_nodes: string[];
+            /** Preserved Nodes */
+            preserved_nodes: string[];
+            /** Created At */
+            created_at: string;
         };
         /** DayPlan */
         DayPlan: {
@@ -348,6 +416,36 @@ export interface components {
              * @default
              */
             snippet: string;
+        };
+        /** TaskCorrectionRequest */
+        TaskCorrectionRequest: {
+            /**
+             * Message
+             * @default
+             */
+            message: string;
+            /** Patch */
+            patch?: {
+                [key: string]: unknown;
+            };
+        };
+        /** TaskMemory */
+        TaskMemory: {
+            /**
+             * Version
+             * @default 0
+             */
+            version: number;
+            /** Day Constraints */
+            day_constraints?: {
+                [key: string]: string[];
+            };
+            /** Avoid Preferences */
+            avoid_preferences?: string[];
+            /** Notes */
+            notes?: string[];
+            /** History */
+            history?: components["schemas"]["CorrectionRecord"][];
         };
         /** TaskPage */
         TaskPage: {
@@ -663,6 +761,103 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resume_api_v1_tasks__task_id__resume_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    memory_api_v1_tasks__task_id__memory_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskMemory"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    correct_api_v1_tasks__task_id__correct_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaskCorrectionRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             202: {

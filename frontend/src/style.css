@@ -10,3 +10,31 @@
 .field{font-size:12px}.mode-note{font-size:11px}.intro>p{font-size:13px}.node-description,.inspector-section p,.inspector-section li{font-size:12px}.history-item strong{font-size:13px}.history-item small{font-size:10px}.task-heading>div>p{font-size:11px}.task-page .help{font-size:12px}
 @media(max-width:760px){.drawer-backdrop{display:block}.field{font-size:12px}.mode-note{font-size:11px}.intro>p{font-size:12px}.task-heading>div>p{font-size:11px}.demo-notice{font-size:11px}.metrics>div>span{font-size:11px}.tabs button{font-size:12px}.mobile-stages strong{font-size:14px}.mobile-stages small{font-size:11px}.event-row{font-size:11px}.event-node{min-width:58px}.event-row time{font-size:9px}.activity h4{font-size:14px}.activity p{font-size:12px}.activity-links{font-size:10px}.result-header p{font-size:12px}.node-description,.inspector-section p,.inspector-section li{font-size:13px}.call-item{font-size:12px}.call-item>span{font-size:12px}.raw-output summary{font-size:12px}.tips-card ul{font-size:13px}.budget-card>p{font-size:12px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.vue-flow__edge.animated path{animation:none!important}}
+
+.task-memory{padding:20px 24px;margin-bottom:22px;overflow-wrap:anywhere}
+.memory-heading{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+.memory-version{background:#edf7f0;color:#267b65;border-radius:5px;padding:3px 8px;font-size:11px}
+.memory-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 24px;margin:0;font-size:12px;line-height:1.7}
+.memory-facts dt,.correction-form label{font-weight:600;color:var(--heading-text)}
+.memory-facts dd{margin:2px 0 0;color:var(--body-text)}
+.correction-history{margin-top:12px;color:var(--body-text);font-size:12px}
+.correction-history summary{cursor:pointer;width:fit-content}
+.correction-history ol{list-style:none;margin:8px 0 0;padding:0}
+.correction-history li{border-left:2px solid var(--line);padding-left:12px;margin:10px 0}
+.correction-history strong{margin-right:5px;color:var(--heading-text)}
+.correction-form{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:8px 12px;border-top:1px solid var(--line);margin-top:14px;padding-top:12px;font-size:12px}
+.correction-form label{grid-column:1/-1}
+.correction-form textarea{min-height:58px}
+.failure-actions{display:flex;flex-wrap:wrap;gap:8px}
+.failure-actions button{white-space:nowrap}
+.event-with-summary>small{white-space:normal;overflow-wrap:anywhere;color:var(--body-text)}
+@media(max-width:760px){
+  .task-memory{padding:16px}
+  .memory-heading h3{font-size:16px}
+  .memory-facts,.correction-form{grid-template-columns:minmax(0,1fr)}
+  .correction-form button{justify-self:end}
+  .task-failure{flex-direction:column}
+  .event-with-summary{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto}
+  .event-with-summary>small{display:block;grid-area:2/2/3/-1;font-size:10px}
+  .event-with-summary>time{grid-column:4}
+}
