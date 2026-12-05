@@ -1,38 +1,39 @@
 # 部署、配置与恢复
 
-## 运行位置
+## 运行架构
 
-服务器应用：`/opt/travel-planner`，Compose 项目名 `travel-planner`。前端端口仅监听 `127.0.0.1:18130`，后端仅在 Compose 网络可达。公网入口为 `https://your-domain.example/travel/`，整个前缀由 OpenResty Basic 认证保护。密码哈希文件位于站点的 `travel/access.htpasswd`，不要公开该文件。
-
+- 默认使用 `docker-compose.yml` 启动前后端容器：前端仅绑定 `127.0.0.1:18130`，后端仅在 Compose 内部网络提供服务。
+- 生产环境建议通过反向代理（Nginx / OpenResty）在 `/travel/` 前缀下提供 HTTPS 与 HTTP Basic 认证保护，并在服务器 `.env` 中配置 `ALLOWED_ORIGINS=https://your-domain.example`。
 
 ## 更新与模型配置
 
-1. 在本地运行测试、生成 OpenAPI 类型、执行前端构建。
-2. 执行 `scripts/package.py`，通过现有 SSH 密钥上传源码包。
-3. 发布包采用本机生成的前端 dist 和 Linux CPython 3.12 wheels，执行 `scripts/package.py --release` 打包。wheels 对应锁定依赖，发布时一并保存 SHA256 清单。`scripts/deploy_remote.py` 在服务器以 root 执行，先备份站点配置和已有部署资料，再通过 `docker-compose.release.yml` 离线安装应用依赖、健康检查、接入路由；基础镜像仍需 Docker Registry。部署回执在服务器 `outputs/deployment.json`。
-4. 使用独立 `/opt/travel-planner/.env` 配置模型地址、模型名与密钥。配置完成后在应用目录执行 `sudo docker compose up -d --force-recreate backend`。就绪接口只返回是否已配置，不测试真实连通性；还须手动完成一次真实规划验证。
+1. 在本地运行测试、生成 OpenAPI 类型（`scripts/export_schema.py` + `npm run api:types`）、执行前端生产构建（`npm run build`）。
+2. 如目标主机网络受限，可在本地预先准备 Linux CPython 3.12 wheels 与前端 `dist/`，配合 `docker-compose.release.yml` 离线构建镜像。
+3. 在服务器部署目录的 `.env` 单独配置 `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY` 与 `ALLOWED_ORIGINS`（权限设为 `0600`，不入库）。修改配置后执行：
 
-本轮先上线演示模式，真实模型未配置。演示没有网络资料与真实费用，演示通过仅确认应用交互、工作流、存储与事件链路。
+```sh
+docker compose up -d --force-recreate backend
+```
+
+4. 启动后可通过 `/travel/api/health` 与 `/travel/api/v1/readiness` 检查服务健康和模型配置就绪状态（`readiness` 仅检查配置项非空，不触发真实模型调用）。
 
 ## 数据备份
 
-使用 SQLite backup API 生成一致性快照：
+SQLite 使用 WAL 模式（`user_version=3`，含 `tasks`、`events`、`checkpoints`、`task_memories` 表）。请使用 SQLite backup API 生成一致性快照，不要直接复制正在写入的 WAL 文件：
 
 ```sh
-cd /opt/travel-planner
-sudo docker compose exec -T backend python -c "import sqlite3; a=sqlite3.connect('/data/travel.sqlite3'); b=sqlite3.connect('/data/snapshot.sqlite3'); a.backup(b); b.close()"
+docker compose exec -T backend python -c "import sqlite3; a=sqlite3.connect('/data/travel.sqlite3'); b=sqlite3.connect('/data/snapshot.sqlite3'); a.backup(b); b.close()"
 ```
 
-从后端容器复制 `/data/snapshot.sqlite3` 到受保护的备份目录。数据库包含用户的目的地、日期、偏好和历史结果，按个人资料保存。
+随后通过 `docker cp` 将 `/data/snapshot.sqlite3` 拷出到受保护的备份目录。
 
 ## 回退
 
-部署前备份目录为 `/var/backups/travel-planner/<UTC时间>`，实际路径见部署回执。
-
-- 首次上线回退：恢复其中的 `travel.conf` 到 `/etc/nginx/conf.d/`，在 OpenResty 容器执行 `nginx -t`，通过后 `nginx -s reload`，再于应用目录执行 `docker compose down`。不要添加 `-v`，保留数据库卷。
-- 后续升级回退：使用备份目录记录的镜像，或 `xingji-backend:backup-<时间>`、`xingji-frontend:backup-<时间>`，恢复原 Compose 与站点配置，再启动并核验。数据结构变化时先停后端，保留当前数据副本，再从一致性快照恢复数据库；不要在运行中覆盖 SQLite/WAL 文件。
-- 只增加或移除本项目 `/travel/` include；博客根路由和 `/robot/` 的既有访问策略独立维护。
+- 升级前建议为当前镜像打备份标签（如 `xingji-backend:backup-<timestamp>`、`xingji-frontend:backup-<timestamp>`）并导出 SQLite 一致性快照。
+- 停止服务时使用 `docker compose down`（**不要加 `-v`**，避免删除持久化数据卷）。如需恢复数据库快照，先停止后端容器再替换数据文件。
 
 ## 日志与排查
 
-`docker compose ps` 查看健康状态；`docker compose logs --tail 100 backend` 查看接口日志。执行事件保存在数据库中，可通过 UI 节点与时间轴核对。失败任务手动重试会创建关联的新任务，真实模式可能再次消耗模型额度。当前一个运行任务、十个等待任务，适合个人使用；不支持多个 Uvicorn worker 或多副本并发抢占队列。
+- `docker compose ps` 查看容器健康状态；
+- `docker compose logs --tail 100 backend` 查看后端日志；
+- 当前为单进程串行队列（1 个运行中任务、最多 10 个排队），不支持多 Uvicorn worker 并发抢占队列。
