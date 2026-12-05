@@ -1,5 +1,13 @@
 # 行迹 · 可观察的 Agent 旅行工作台
 
+## 本地单 / 多 Agent 对照实验
+
+执行 `scripts/Start-Evaluation.ps1`，打开 http://127.0.0.1:5173/travel/lab 。仅启动本地前端，不启动后端、不读取模型配置；停止执行 `scripts/Stop-Evaluation.ps1`。前端依赖与 Python 环境需先按下文安装。
+
+9 个合成旅行任务 × 3 个配对种子 × 2 种确定性策略；包含闭馆、预算冲突与暂时/持续工具超时。共享工具、规划函数、额度与评分器。耗时使用模拟时钟，另列引擎墙钟；页面可查看每步输入、输出、修订和状态。回放不重新运行工具，开发模式且 loopback 地址才提供入口，生产构建不注册该页面。
+
+重新生成：`.venv/Scripts/python.exe evaluations/engine.py`。评分器与离线回归：`.venv/Scripts/python.exe -m unittest discover -s evaluations -v`。方法与范围见 `specs/evaluation_design.md`；实验结果及反例博客草稿见 `docs/blog/single-vs-multi-agent.md`。报告数据为 `frontend/src/evaluation/report.json`，包含 fixture 指纹与完整事件；本文中的模拟评测与原有真实规划工作流分别实现。
+
 行迹把旅行规划组织为一张可交互的协作图。查看节点的输入摘要、工具调用和公开产出，沿事件时间轴回看执行过程，再从每日行程追溯到编排节点与资料来源。
 
 ## 本地运行
@@ -23,20 +31,23 @@ cd ..
 
 演示使用固定样例，不调用模型和在线工具，行程与费用为示意。所有节点状态来自实际执行事件，回放只读取历史事件。演示调用数为零，token 显示“未提供”。
 
-真实生成在项目 `.env` 配置 `OPENAI_BASE_URL`（OpenAI 兼容接口，通常以 `/v1` 结尾）、`OPENAI_MODEL` 和 `OPENAI_API_KEY`，重启后选择“真实生成”。密钥保留在本地/服务器环境；模型需支持足够长的 JSON 输出。CNY 是当前支持的预算币种，预算和活动费用都按全体人员口径计算，费用属于估算而非可预订报价。搜索采用 DuckDuckGo 网页搜索，天气采用 Open-Meteo；搜索限流、地名匹配或预报范围不足时会保留缺项。
+真实生成在项目 `.env` 配置 `OPENAI_BASE_URL`（OpenAI 兼容接口，通常以 `/v1` 结尾）、`OPENAI_MODEL` 和 `OPENAI_API_KEY`，重启后选择“真实生成”。密钥保留在本地/服务器环境；模型需支持足够长的 JSON 输出。CNY 是当前支持的预算币种，预算和活动费用都按全体人员口径计算，费用属于估算而非可预订报价。搜索采用 DuckDuckGo HTML → 中文 Wikivoyage MediaWiki API 双源回退，天气采用 Open-Meteo；工具超时或资料不足时会保留缺项。
 
-当前交付按用户选择先上线演示模式，真实外部模型生成尚未验收。后端自动测试中的模型调用使用 HTTP 测试替身；该结果单独记录。
+已完成 `qwen-plus` 四组真实模型前后效果对比验收（3/3 有效行程、30 条真实外部检索来源、上下文压缩消融输入 Token -28.5%、断点续跑外部调用零重复、连续更正局部重算），完整数据见 `docs/live-evaluation-report.md`。
 
 ## 架构
 
 - 前端：Vue 3、TypeScript、Vue Flow、Pinia、Vue Router，类型由 OpenAPI 生成。
-- 后端：FastAPI → TaskService → LangGraph Workflow → 模型/搜索/天气适配器。
-- 数据：SQLite WAL，保存请求、任务状态、节点产出、来源和递增事件。任务状态与事件事务提交。一次一个任务，最多十个排队；专业节点并行上限二。
-- 图：需求整理 → 顾问/天气 → 预算 → 行程 → 校验 → 必要时修订一次。
-- 任务总时限十分钟，单次模型调用六十秒，最多二十次模型调用/十二次搜索，临时模型网络错误重试一次，重试计入同一任务额度。token 仅记录接口实际返回值，调用失败造成未知用量时保留未提供。
-- 回放是事件的客户端重建，不重跑模型。浏览器断开不停止任务；服务重启将中断任务标为失败，排队任务继续执行。重试创建关联的新任务，可能产生新的模型费用。
+- 后端：FastAPI → TaskService → LangGraph Workflow → 模型/搜索/天气与统一工具执行层（`tools.py`、`context.py`、`memory.py`、`mcp_server.py`）。
+- 数据：SQLite WAL（`user_version=3`），保存请求、任务状态、节点产出、来源、递增事件、持久化检查点（`checkpoints`）与结构化任务记忆（`task_memories`）。一次一个任务，最多十个排队；专业节点并行上限二。
+- 图：需求整理 → 顾问/天气 → 预算 → 行程 → 校验 → 必要时按精确差额修订一次。
+- 模型驱动工具与 MCP：`advisor`/`budget` 通过 Function Calling 受控循环按需调用 `search_travel_info`、`get_weather_forecast`、`check_budget_allocation`，带参数校验、超时与配额拦截及并发天气缓存；同一套工具契约同时通过标准 JSON-RPC 2.0 stdio MCP 服务（`python -m app.mcp_server`）暴露给独立客户端，详见 `docs/mcp-tools.md`。
+- 检查点恢复与结构化任务记忆：节点完成与工具缓存原子落盘，服务重启后自动从断点续跑且外部动作零重复，并支持 `POST /api/v1/tasks/{task_id}/resume`；终态任务支持连续自然语言/结构化更正（`POST /correct`、`GET /memory`），按 DAG 依赖仅失效受影响节点原位重算，详见 `docs/task-memory.md`。
+- 上下文选择与压缩：各节点按职责投影必要状态、相关证据与硬约束，减少输入并完整保留日期、人数、预算与用户更正，详见 `docs/context-selection.md`。
+- 任务总时限十分钟，单次模型调用六十秒，单次工具调用十五秒，最多二十次模型调用/十二次搜索，临时模型网络错误重试一次，重试计入同一任务额度。token 仅记录接口实际返回值，调用失败造成未知用量时保留未提供。
+- 回放是事件的客户端重建，不重跑模型。浏览器断开不停止任务；重试创建关联的新任务，断点续跑与任务更正保持原任务 ID。
 
-API 位于 `/api/v1`。创建和重试需 `Idempotency-Key`；相同标识与请求复用任务，冲突返回 409；队列满返回 429。提供任务分页、事件分页、SSE 续接、节点详情、解析与导出。接口文档本地位于 http://127.0.0.1:8130/api/docs 。服务器路径统一加 `/travel`。
+API 位于 `/api/v1`。创建和重试需 `Idempotency-Key`；相同标识与请求复用任务，冲突返回 409；队列满返回 429。提供任务分页、事件分页、SSE 续接、节点详情、断点续跑、任务记忆与更正、需求解析与导出。接口文档本地位于 http://127.0.0.1:8130/api/docs 。服务器路径统一加 `/travel`。
 
 ## 测试
 
@@ -52,8 +63,8 @@ npm run test:e2e
 
 ## 服务器
 
-Compose 默认将前端端口绑定 `127.0.0.1:18130`；后端只在容器网络提供服务。外部使用 `https://your-domain.example/travel/`，OpenResty 为全部页面/API/下载提供 Basic 密码保护。单用户共享工作区，所有登录者共享同一任务历史。不要直接将内部端口或 API 发布到公网。
+Compose 默认将前端端口绑定 `127.0.0.1:18130`；后端只在容器网络提供服务。生产环境建议在反向代理（如 Nginx / OpenResty）为整个 `/travel/` 前缀配置 HTTPS 与 Basic 密码保护，并在服务器 `.env` 中配置 `ALLOWED_ORIGINS=https://your-domain.example`。不要直接将内部端口或 API 暴露到公网。
 
-服务器在 `/opt/travel-planner/.env` 单独配置模型，执行 `sudo docker compose up -d --force-recreate backend` 后生效。可从本地经 SSH 操作，不把密钥粘贴到聊天、提交记录或公开页面。持久化卷包含旅行请求及结果；备份数据库使用 SQLite backup API，勿直接复制正在写入的 WAL 数据库。
+服务器在部署目录的 `.env` 单独配置模型密钥与允许来源，执行 `docker compose up -d --force-recreate backend` 后生效。切勿把密钥写入仓库、提交记录或公开页面。持久化卷包含旅行请求及结果；备份数据库使用 SQLite backup API，勿直接复制正在写入的 WAL 数据库。
 
 部署/恢复细节见 `docs/operations.md`。
