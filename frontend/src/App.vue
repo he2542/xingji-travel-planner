@@ -4,13 +4,14 @@ import { useRoute } from 'vue-router'
 import { Compass, Plus, History, ArrowUpRight, Waypoints, PanelLeftClose, Menu } from 'lucide-vue-next'
 import { useTasks } from './stores/tasks'
 import { statusText } from './api/client'
+import { localLabEnabled } from './evaluation/local'
 const tasks=useTasks(), route=useRoute(), open=ref(false), historyError=ref('')
 const navigationError=ref(false)
 const showNavigationError=()=>{navigationError.value=true}
 const reload=()=>window.location.reload()
 onMounted(()=>window.addEventListener('xingji:navigation-error',showNavigationError))
 onBeforeUnmount(()=>window.removeEventListener('xingji:navigation-error',showNavigationError))
-onMounted(()=>tasks.refresh().catch(()=>historyError.value='历史暂未连接'))
+onMounted(()=>{if(!window.location.pathname.replace(/\/$/,'').endsWith('/lab'))tasks.refresh().catch(()=>historyError.value='历史暂未连接')})
 </script>
 <template>
   <div class="shell">
@@ -19,6 +20,7 @@ onMounted(()=>tasks.refresh().catch(()=>historyError.value='历史暂未连接')
       <RouterLink to="/" class="brand" @click="open=false"><span class="brand-mark"><Compass :size="27"/></span><span>行迹<small>XINGJI</small></span></RouterLink>
       <div class="side-caption">让每一步协作，都有迹可循。</div>
       <RouterLink to="/" class="new-trip" @click="open=false"><Plus :size="18"/> 开启新旅程 <span>↗</span></RouterLink>
+      <RouterLink v-if="localLabEnabled" to="/lab" class="new-trip" @click="open=false">本地对照实验 ↗</RouterLink>
       <div class="nav-label"><History :size="14"/> 旅程档案 <span>{{tasks.total.toString().padStart(2,'0')}}</span></div>
       <div class="history-list">
         <RouterLink v-for="task in tasks.items" :key="task.id" :to="`/tasks/${task.id}`" class="history-item" :class="{active:route.params.id===task.id}" @click="open=false">
