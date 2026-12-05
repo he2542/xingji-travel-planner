@@ -1,4 +1,5 @@
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import Literal
 from pydantic import BaseModel, Field, HttpUrl, model_validator, ConfigDict
 
@@ -193,10 +194,15 @@ def validate_plan(plan: PlanResult, request: TravelRequest, sources: list[Source
             last = a.end
             if not set(a.source_ids) <= known:
                 errors.append('活动引用了不存在的来源')
-        if abs(sum(a.cost for a in day.activities) - day.estimated_cost) > .02:
-            errors.append(f'{day.date} 费用加总不一致')
-    if abs(sum(d.estimated_cost for d in plan.days) - plan.total_cost) > .02:
-        errors.append('总费用加总不一致')
-    if plan.total_cost > request.budget_total:
-        errors.append('总费用超过用户预算')
+        actual = sum((Decimal(str(a.cost)) for a in day.activities), Decimal(0))
+        diff = actual - Decimal(str(day.estimated_cost))
+        if abs(diff) > Decimal('0.02'):
+            errors.append(f'{day.date} 费用加总不一致：活动之和 ¥{actual:g} ≠ 填报 estimated_cost ¥{day.estimated_cost:g}（差额 {diff:+g}）')
+    actual_total = sum(Decimal(str(d.estimated_cost)) for d in plan.days)
+    reported_total = Decimal(str(plan.total_cost))
+    if actual_total != reported_total and abs(diff := actual_total - reported_total) > Decimal('0.02'):
+        errors.append(f'总费用加总不一致：每日之和 ¥{actual_total:g} ≠ 填报 total_cost ¥{plan.total_cost:g}（差额 {diff:+g}）')
+    over = Decimal(str(plan.total_cost)) - Decimal(str(request.budget_total))
+    if over > 0:
+        errors.append(f'总费用 ¥{plan.total_cost:g} 超过用户预算 ¥{request.budget_total:g}（超出 ¥{over:g}）')
     return list(dict.fromkeys(errors))

@@ -60,6 +60,9 @@ def offline_http(monkeypatch):
                 return httpx.Response(503)
             return httpx.Response(200, text='<div class="result"><a class="result__a" '
                                   'href="https://example.com/guide">旅行资料</a></div>')
+        if host == 'zh.wikivoyage.org':
+            assert scenario == 'tool_error'
+            return httpx.Response(503)
         if host == 'geocoding-api.open-meteo.com':
             if scenario == 'tool_error':
                 raise httpx.ReadTimeout('offline timeout', request=request)
@@ -199,7 +202,7 @@ async def test_live_statistics(tmp_path, settings, offline_http, scenario, statu
     assert bool(case['validate_errors']) is not valid
     assert bool(case['error']) == (status == 'failed')
     if scenario in ('invalid', 'repair_error'):
-        assert '总费用加总不一致' in case['validate_errors']
+        assert any(e.startswith('总费用加总不一致：') for e in case['validate_errors'])
     if scenario == 'repair_error':
         assert case['node_statuses']['repair'] == 'failed'
     if scenario == 'partial':

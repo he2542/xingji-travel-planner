@@ -3,7 +3,7 @@ import json
 from copy import deepcopy
 import uuid
 from datetime import date, datetime, timezone
-from urllib.parse import urlparse, parse_qs, unquote
+from urllib.parse import urlparse, parse_qs, quote
 import httpx
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, ValidationError
@@ -104,7 +104,12 @@ class Providers:
         # Exactly one schema correction; network retry accounting stays in _completion.
         for correction in range(2):
             try:
-                return schema.model_validate_json(message.get('content') or '')
+                content = (message.get('content') or '').strip()
+                opening, _, rest = content.partition('\n')
+                inner, _, closing = rest.rpartition('\n')
+                if opening.rstrip() == '```json' and closing == '```':
+                    content = inner
+                return schema.model_validate_json(content)
             except ValidationError as exc:
                 if correction:
                     raise ProviderError('模型返回内容不符合约定的结构，请重试或更换模型') from None
@@ -160,34 +165,76 @@ class Providers:
             raise ProviderError('搜索次数已达本任务上限')
         self.searches += 1
         self.emit('tool_started', {'tool': 'search', 'query': query}, node)
-        try:
-            r = await self.client.get('https://html.duckduckgo.com/html/', params={'q': query},
-                                      headers={'User-Agent': 'Mozilla/5.0'}, timeout=15)
-            r.raise_for_status()
-            soup = BeautifulSoup(r.text, 'html.parser')
-            out = []
-            for result in soup.select('.result')[:5]:
-                link = result.select_one('.result__a')
-                if not link:
-                    continue
-                url = link.get('href', '')
-                if url.startswith('//'):
-                    url = 'https:' + url
-                if 'duckduckgo.com/l/' in url:
-                    url = parse_qs(urlparse(url).query).get('uddg', [''])[0]
-                if urlparse(url).scheme not in ('https', 'http'):
-                    continue
-                snippet = result.select_one('.result__snippet')
-                source = Source(id='s-' + uuid.uuid4().hex[:10], title=link.get_text(' ', strip=True)[:300],
-                                url=url, fetched_at=now(), snippet=snippet.get_text(' ', strip=True)[:900] if snippet else '')
-                self.sources.append(source)
-                out.append(source.model_dump(mode='json'))
-            self.cache[query] = out
-            self.emit('tool_completed', {'tool': 'search', 'count': len(out), 'sources': out}, node)
-            return out
-        except (httpx.HTTPError, ValueError):
+        succeeded = False
+        sources = []
+        for fetch in (self._search_duckduckgo, self._search_wikivoyage):
+            try:
+                # Leave room for the fallback within the registry's tool deadline.
+                async with asyncio.timeout(min(7, self.settings.tool_timeout * 0.45)):
+                    sources = await fetch(query)
+            except (TimeoutError, httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+                continue
+            succeeded = True
+            if sources:
+                break
+        if not succeeded:
             self.emit('tool_error', {'tool': 'search', 'message': '搜索服务不可用'}, node)
             return []
+        self.sources.extend(sources)
+        out = [source.model_dump(mode='json') for source in sources]
+        self.cache[query] = out
+        self.emit('tool_completed', {'tool': 'search', 'count': len(out), 'sources': out}, node)
+        return out
+
+    @staticmethod
+    def _search_source(title, url, snippet):
+        try:
+            return Source(id='s-' + uuid.uuid4().hex[:10], title=title[:300], url=url,
+                          fetched_at=now(), kind='search', snippet=snippet[:900])
+        except ValidationError:
+            return None
+
+    async def _search_duckduckgo(self, query):
+        r = await self.client.get('https://html.duckduckgo.com/html/', params={'q': query, 'kl': 'cn-zh'},
+                                  headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                                           'AppleWebKit/537.36 (KHTML, like Gecko) '
+                                           'Chrome/131.0.0.0 Safari/537.36'}, timeout=15)
+        r.raise_for_status()
+        sources = []
+        for result in BeautifulSoup(r.text, 'html.parser').select('.result'):
+            link = result.select_one('.result__a')
+            if not link:
+                continue
+            url = link.get('href', '')
+            if url.startswith('//'):
+                url = 'https:' + url
+            if url.startswith('/l/'):
+                url = 'https://html.duckduckgo.com' + url
+            parsed = urlparse(url)
+            if parsed.hostname in ('duckduckgo.com', 'html.duckduckgo.com') and parsed.path == '/l/':
+                url = parse_qs(parsed.query).get('uddg', [''])[0]
+            snippet = result.select_one('.result__snippet')
+            source = self._search_source(link.get_text(' ', strip=True), url,
+                                         snippet.get_text(' ', strip=True) if snippet else '')
+            if source:
+                sources.append(source)
+                if len(sources) == 5:
+                    break
+        return sources
+
+    async def _search_wikivoyage(self, query):
+        r = await self.client.get('https://zh.wikivoyage.org/w/api.php', params={
+            'action': 'query', 'list': 'search', 'srsearch': query, 'format': 'json', 'srlimit': 5,
+        }, headers={'User-Agent': 'XingjiTravelPlanner/1.0'}, timeout=15)
+        r.raise_for_status()
+        sources = []
+        for item in r.json()['query']['search'][:5]:
+            title = item['title']
+            snippet = BeautifulSoup(item.get('snippet', ''), 'html.parser').get_text()
+            source = self._search_source(title, 'https://zh.wikivoyage.org/wiki/' + quote(title), snippet)
+            if source:
+                sources.append(source)
+        return sources
 
     async def weather(self, destination: str, start, end):
         key = (destination, start, end)
