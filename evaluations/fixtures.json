@@ -1,0 +1,14 @@
+{
+  "version": "travel-paired-v1",
+  "cases": [
+    {"id":"simple","name":"杭州轻量一日游","budget":900,"latency":1},
+    {"id":"slow-tools","name":"独立资料查询较慢","budget":900,"latency":6},
+    {"id":"closure","name":"博物馆临时闭馆","budget":900,"latency":2,"closure_at":5},
+    {"id":"budget","name":"预算冲突但允许替代","budget":440,"latency":2},
+    {"id":"impossible","name":"必去博物馆与预算不可兼得","budget":300,"latency":1,"must_museum":true},
+    {"id":"timeout-once","name":"天气首次超时后恢复","budget":900,"latency":3,"timeout_tool":"weather","timeout_attempts":1},
+    {"id":"timeout-always","name":"住宿持续超时","budget":900,"latency":2,"timeout_tool":"hotel","timeout_attempts":99},
+    {"id":"combined","name":"闭馆、紧预算与天气超时","budget":440,"latency":2,"closure_at":4,"timeout_tool":"weather","timeout_attempts":1},
+    {"id":"optional-timeout","name":"天气持续超时但保留可行计划","budget":900,"latency":2,"timeout_tool":"weather","timeout_attempts":99}
+  ]
+}
