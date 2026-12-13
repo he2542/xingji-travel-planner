@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     openai_api_key: str = ''
     database_path: str = str(ROOT / 'data/travel.sqlite3')
     task_timeout: float = 600
-    model_timeout: float = 60
+    model_timeout: float = 180
     tool_timeout: float = 15
     queue_limit: int = 10
     root_path: str = ''
