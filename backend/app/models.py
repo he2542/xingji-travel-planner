@@ -74,11 +74,15 @@ class Source(BaseModel):
     snippet: str = ''
 
 
+TIP_DESCRIPTION = '面向游客的常规旅行建议，包括预约、穿搭、交通提醒和费用估算口径说明（如不含往返大交通）。'
+WARNING_DESCRIPTION = '仅记录外部关键资料缺失、工具调用失败、关键信息无法核实或约束无法满足的问题。资料齐全且无缺项时必须返回空列表 []。'
+
+
 class Note(BaseModel):
     summary: str = Field(min_length=1, max_length=6000)
-    suggestions: list[str] = Field(default_factory=list, max_length=20)
+    suggestions: list[str] = Field(default_factory=list, max_length=20, description=TIP_DESCRIPTION)
     source_ids: list[str] = Field(default_factory=list)
-    warnings: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list, description=WARNING_DESCRIPTION)
 
 
 class Activity(BaseModel):
@@ -104,8 +108,8 @@ class PlanResult(BaseModel):
     total_cost: float = Field(ge=0)
     currency: Literal['CNY'] = 'CNY'
     budget_note: str = '费用为全体出行人员的估算，非实时报价；活动费用包含当日住宿、餐饮及交通。'
-    local_tips: list[str] = Field(default_factory=list)
-    warnings: list[str] = Field(default_factory=list)
+    local_tips: list[str] = Field(default_factory=list, description=TIP_DESCRIPTION)
+    warnings: list[str] = Field(default_factory=list, description=WARNING_DESCRIPTION)
 
 
 class ParseRequest(BaseModel):

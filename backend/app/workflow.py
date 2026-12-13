@@ -24,6 +24,12 @@ NODES = [
 ]
 
 
+def tip_instructions(field: str) -> str:
+    return (f'常规出行建议、预约提醒、穿搭保暖、交通提示和预算估算口径（如不含往返大交通）写入 {field}。'
+            '仅在工具调用失败、未检索到关键资料、关键信息无法核实或无法满足约束时写入 warnings。'
+            '资料齐全且无缺项时 warnings 必须为 []。')
+
+
 def merge(a, b):
     return {**a, **b}
 
@@ -131,9 +137,11 @@ class Workflow:
                         suggestions=['上午安排户外慢行，下午保留文化体验', '预留休息时间与跨区域交通时间'],
                         warnings=['演示样例用于体验协作流程，地点、费用均为示意'])
         else:
-            note = await self.providers.model_with_tools('advisor', '你是旅行顾问。根据目的地、兴趣、日期自主选择工具和检索词，获取候选体验和当地注意事项。按需查询天气。资料不足要标记，不编造价格和营业时间。source_ids 只可使用工具返回的资料 ID。',
-                                               self.select_context('advisor', build_advisor_context, {}), Note,
-                                               self.tools, ['search_travel_info', 'get_weather_forecast'])
+            note = await self.providers.model_with_tools(
+                'advisor', '你是旅行顾问。根据目的地、兴趣、日期自主选择工具和检索词，获取候选体验和当地注意事项。'
+                '按需查询天气。不编造价格和营业时间。source_ids 只可使用工具返回的资料 ID。' + tip_instructions('suggestions'),
+                self.select_context('advisor', build_advisor_context, {}), Note,
+                self.tools, ['search_travel_info', 'get_weather_forecast'])
             known = {s.id for s in self.providers.sources}
             note.source_ids = [s for s in note.source_ids if s in known]
             if not any(s.kind == 'search' for s in self.providers.sources):
@@ -155,10 +163,12 @@ class Workflow:
             result = Note(summary=f'预算口径为 {self.request.group_size} 人全程总额 ¥{self.request.budget_total:g}，演示行程使用约 80%，保留弹性。',
                           suggestions=['住宿、餐饮和交通计入活动估算', '全部费用统一使用人民币'], warnings=['费用为演示估算'])
         else:
-            result = await self.providers.model_with_tools('budget', '你是预算分析师。费用全部使用 CNY，统一为全体人数全行程总额。根据候选体验分配交通、住宿、餐饮、活动预算，保留弹性。可调用 check_budget_allocation 核对每日分配、总价和预算差额。区分估算与来源中的价格，不编造实时报价。',
-                                                 self.select_context('budget', build_budget_context,
-                                                                     {'outputs': state['outputs']}, state['outputs']), Note,
-                                                 self.tools, ['check_budget_allocation'])
+            result = await self.providers.model_with_tools(
+                'budget', '你是预算分析师。费用全部使用 CNY，统一为全体人数全行程总额。根据候选体验分配交通、住宿、餐饮、活动预算，保留弹性。'
+                '可调用 check_budget_allocation 核对每日分配、总价和预算差额。区分估算与来源中的价格，不编造实时报价。'
+                + tip_instructions('suggestions'),
+                self.select_context('budget', build_budget_context, {'outputs': state['outputs']}, state['outputs']),
+                Note, self.tools, ['check_budget_allocation'])
         return {'outputs': {'budget': result.model_dump(mode='json')}}
 
     def demo_plan(self):
@@ -189,10 +199,13 @@ class Workflow:
             result = self.demo_plan()
         else:
             sources = [source.model_dump(mode='json') for source in self.providers.sources]
-            result = await self.providers.model('itinerary', '你是行程编排师。完整覆盖用户旅行日期，每天活动按时间排序且不重叠，尊重饮食、活动强度、交通、住宿和特殊要求。活动 cost 为全体人员费用，包含餐饮交通住宿，每日 estimated_cost=当天活动 cost 之和，total_cost=每日之和，不超过总预算。source_ids 只能使用提供的来源，未知信息标明估算。',
-                                               self.select_context('itinerary', build_itinerary_context,
-                                                                   {'outputs': state['outputs'], 'sources': sources},
-                                                                   state['outputs'], sources), PlanResult)
+            result = await self.providers.model(
+                'itinerary', '你是行程编排师。完整覆盖用户旅行日期，每天活动按时间排序且不重叠，尊重饮食、活动强度、交通、住宿和特殊要求。'
+                '活动 cost 为全体人员费用，包含餐饮交通住宿，每日 estimated_cost=当天活动 cost 之和，total_cost=每日之和，不超过总预算。'
+                'source_ids 只能使用提供的来源，未知信息标明估算。' + tip_instructions('local_tips'),
+                self.select_context('itinerary', build_itinerary_context,
+                                    {'outputs': state['outputs'], 'sources': sources}, state['outputs'], sources),
+                PlanResult)
         return {'result': result.model_dump(mode='json'), 'outputs': {'itinerary': result.model_dump(mode='json')}}
 
     async def validate(self, state):
@@ -205,7 +218,7 @@ class Workflow:
         result = await self.providers.model(
             'repair', '修订旅行行程，仅修复给定规则错误，保留符合偏好的安排。根据错误列表中的精确数值差额逐日核对 '
             'sum(activity.cost) == day.estimated_cost，再核对 sum(day.estimated_cost) == total_cost <= budget_total。'
-            '返回完整结构化行程，所有费用为 CNY 全体总额。',
+            '返回完整结构化行程，所有费用为 CNY 全体总额。' + tip_instructions('local_tips'),
             self.select_context('repair', build_repair_context,
                                 {'plan': state['result'], 'errors': state['errors'], 'sources': sources},
                                 state['result'], state['errors'], sources), PlanResult)

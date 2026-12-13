@@ -18,6 +18,7 @@ from scripts.run_full_comparison import run_full_comparison
 
 
 SECRET = 'comparison-offline-secret'
+BOCHA_SECRET = 'offline-bocha-key'
 SNIPPET = '旅行资料与场馆参观信息。' * 48
 
 
@@ -25,7 +26,7 @@ SNIPPET = '旅行资料与场馆参观信息。' * 48
 def settings(tmp_path):
     return Settings(_env_file=None, database_path=str(tmp_path / 'business.sqlite3'),
                     openai_api_key=SECRET, openai_base_url='https://model.test/v1',
-                    openai_model='mock-travel')
+                    openai_model='mock-travel', bocha_api_key='')
 
 
 def test_exact_arithmetic_feedback():
@@ -62,20 +63,71 @@ async def test_parse_fenced_json_without_retry(settings):
         await p.close()
 
 
-@pytest.mark.parametrize(('ddg', 'wiki', 'expected_host', 'event_type'), [
-    ('results', 'unexpected', 'example.com', 'tool_completed'),
-    ('empty', 'results', 'zh.wikivoyage.org', 'tool_completed'),
-    ('http_error', 'results', 'zh.wikivoyage.org', 'tool_completed'),
-    ('timeout', 'results', 'zh.wikivoyage.org', 'tool_completed'),
-    ('timeout', 'http_error', None, 'tool_error'),
-    ('empty', 'http_error', None, 'tool_completed'),
-    ('http_error', 'empty', None, 'tool_completed'),
-])
-async def test_search_sources(settings, ddg, wiki, expected_host, event_type):
-    requests, events = [], []
+async def test_bocha_preferred(settings, monkeypatch):
+    settings.bocha_api_key = BOCHA_SECRET
+    requests = []
+    items = [{'name': f'景点{i}', 'url': f'https://example.com/{i}', 'snippet': f'摘要{i}'}
+             for i in range(6)]
+    items[0]['summary'] = '优先使用总结'
 
     def respond(request):
         requests.append(request)
+        assert request.method == 'POST' and str(request.url) == 'https://api.bochaai.com/v1/web-search'
+        assert request.headers['Authorization'] == f'Bearer {BOCHA_SECRET}'
+        assert request.headers['Content-Type'] == 'application/json'
+        assert json.loads(request.content) == {'query': '成都', 'summary': True, 'count': 5}
+        assert request.extensions['timeout']['read'] == 15
+        return httpx.Response(200, json={'code': 200, 'data': {'webPages': {'value': items}}})
+
+    configure_transport(monkeypatch, respond)
+    p = Providers(settings, False, lambda *args: None)
+    try:
+        results = await p.search('advisor', '成都')
+        assert len(requests) == 1
+        assert results == [s.model_dump(mode='json') for s in p.sources]
+        assert [(s['title'], s['url'], s['snippet'], s['kind']) for s in results] == [
+            (item['name'], item['url'], item.get('summary') or item['snippet'], 'search')
+            for item in items[:5]
+        ]
+    finally:
+        await p.close()
+
+
+async def test_clean_redacts_both_keys(settings):
+    settings.bocha_api_key = BOCHA_SECRET
+    p = Providers(settings, False, lambda *args: None)
+    try:
+        assert p.clean({'keys': [SECRET, f'Bearer {BOCHA_SECRET}']}) == {
+            'keys': ['[REDACTED]', 'Bearer [REDACTED]']}
+    finally:
+        await p.close()
+
+
+@pytest.mark.parametrize(('bocha', 'ddg', 'wiki', 'expected_host', 'event_type'), [
+    ('disabled', 'results', 'unexpected', 'example.com', 'tool_completed'),
+    ('blank', 'empty', 'results', 'zh.wikivoyage.org', 'tool_completed'),
+    ('disabled', 'http_error', 'results', 'zh.wikivoyage.org', 'tool_completed'),
+    ('disabled', 'timeout', 'results', 'zh.wikivoyage.org', 'tool_completed'),
+    ('disabled', 'timeout', 'http_error', None, 'tool_error'),
+    ('disabled', 'empty', 'http_error', None, 'tool_completed'),
+    ('disabled', 'http_error', 'empty', None, 'tool_completed'),
+    (403, 'results', 'unexpected', 'example.com', 'tool_completed'),
+    (500, 'empty', 'results', 'zh.wikivoyage.org', 'tool_completed'),
+    ('bad_code', 'results', 'unexpected', 'example.com', 'tool_completed'),
+    ('bad_code', 'http_error', 'http_error', None, 'tool_error'),
+    ('empty', 'timeout', 'results', 'zh.wikivoyage.org', 'tool_completed'),
+])
+async def test_search_sources(settings, bocha, ddg, wiki, expected_host, event_type):
+    requests, events = [], []
+    settings.bocha_api_key = {'disabled': '', 'blank': '  '}.get(bocha, BOCHA_SECRET)
+
+    def respond(request):
+        requests.append(request)
+        if request.url.host == 'api.bochaai.com':
+            hits = [] if bocha == 'empty' else [{'name': '无效响应', 'url': 'https://example.com/invalid'}]
+            return httpx.Response(bocha if isinstance(bocha, int) else 200, json={
+                'code': 400 if bocha == 'bad_code' else 200, 'data': {'webPages': {'value': hits}}})
+        assert 'Authorization' not in request.headers
         if request.url.host == 'html.duckduckgo.com':
             assert dict(request.url.params) == {'q': '成都', 'kl': 'cn-zh'}
             assert 'Mozilla/5.0 (' in request.headers['User-Agent']
@@ -103,7 +155,11 @@ async def test_search_sources(settings, ddg, wiki, expected_host, event_type):
     p.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     try:
         sources = await p.search('advisor', '成都')
-        assert len(requests) == (1 if ddg == 'results' else 2)
+        hosts = ['api.bochaai.com'] if bocha not in ('disabled', 'blank') else []
+        hosts.append('html.duckduckgo.com')
+        if ddg != 'results':
+            hosts.append('zh.wikivoyage.org')
+        assert [r.url.host for r in requests] == hosts
         assert [e[0] for e in events] == ['tool_started', event_type]
         assert p.searches == 1
         if expected_host:
@@ -165,6 +221,79 @@ def plan_for(request):
 def configure_transport(monkeypatch, respond):
     client = httpx.AsyncClient
     monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw: client(**kw, transport=httpx.MockTransport(respond)))
+
+
+@pytest.mark.parametrize(('schema', 'tips'), [(Note, 'suggestions'), (PlanResult, 'local_tips')])
+def test_tip_and_warning_descriptions(schema, tips):
+    fields = schema.model_json_schema()['properties']
+    assert all(word in fields[tips]['description'] for word in ('预约', '穿搭', '交通', '估算'))
+    assert all(word in fields['warnings']['description'] for word in ('缺失', '失败', '无法核实', '[]'))
+
+
+@pytest.mark.parametrize('case', ['complete', 'no_results', 'search_error', 'warning', 'invalid_plan'])
+async def test_live_workflow_warning_status(settings, monkeypatch, case):
+    settings.bocha_api_key = BOCHA_SECRET
+    req = TravelRequest(destination='成都', start_date='2026-12-05', end_date='2026-12-05', mode='live')
+    store = Store(settings.database_path)
+    task = store.create(req, case, 10)
+    missing = case in ('no_results', 'search_error')
+    tips = ['提前预约，注意保暖', '估算不含往返大交通']
+    warning = '无法核实场馆开放时间'
+
+    def respond(request):
+        host = request.url.host
+        if host == 'geocoding-api.open-meteo.com':
+            return httpx.Response(200, json={'results': [{'latitude': 30, 'longitude': 104}]})
+        if host == 'api.open-meteo.com':
+            return httpx.Response(200, json={'daily': {'time': [str(req.start_date)]}})
+        if case == 'search_error':
+            return httpx.Response(503)
+        if host == 'api.bochaai.com':
+            hits = [] if missing else [{'name': '旅行指南', 'url': 'https://example.com/guide'}]
+            return httpx.Response(200, json={'code': 200, 'data': {'webPages': {'value': hits}}})
+        if host == 'html.duckduckgo.com':
+            return httpx.Response(200, text='')
+        assert host == 'zh.wikivoyage.org'
+        return httpx.Response(200, json={'query': {'search': []}})
+
+    async def completion(node, body):
+        instruction = body['messages'][0]['content'].splitlines()[0]
+        field = 'suggestions' if node in ('advisor', 'budget') else 'local_tips'
+        assert field in instruction and 'warnings' in instruction and '[]' in instruction
+        if node == 'advisor' and len(body['messages']) == 2:
+            return {'tool_calls': [{'id': 's1', 'type': 'function', 'function': {
+                'name': 'search_travel_info', 'arguments': json.dumps({'query': '成都旅行'})}}]}
+        if node in ('advisor', 'budget'):
+            result = {'summary': '旅行建议', 'suggestions': tips, 'warnings': []}
+        else:
+            result = plan_for(req.model_dump(mode='json'))
+            result.update(local_tips=tips, warnings=[warning] if case == 'warning' else [])
+            if case == 'invalid_plan':
+                result['total_cost'] += 10
+        return {'content': json.dumps(result)}
+
+    configure_transport(monkeypatch, respond)
+    workflow = Workflow(task.id, req, store, settings)
+    workflow.providers._completion = completion
+    await workflow.run()
+    saved = store.get(task.id)
+    assert saved.stats['search_calls'] == 1
+    assert saved.nodes['weather']['status'] == 'completed'
+    if case == 'invalid_plan':
+        assert saved.nodes['validate']['status'] == 'partial'
+        assert saved.nodes['validate']['output']['errors']
+        assert saved.nodes['validate']['attempt'] == 2
+        assert saved.status == 'failed' and '行程校验未通过' in saved.error
+        return
+    expected = ['没有取得在线检索资料，建议待核对'] if missing else []
+    assert saved.nodes['advisor']['output']['warnings'] == expected
+    assert saved.nodes['budget']['output']['suggestions'] == tips
+    assert saved.result.local_tips == tips
+    assert saved.result.warnings == ([warning] if case == 'warning' else expected)
+    assert saved.status == ('completed' if case == 'complete' else 'partial')
+    for node in ('brief', 'advisor', 'weather', 'budget', 'itinerary', 'validate'):
+        partial = (missing and node == 'advisor') or (case == 'warning' and node == 'itinerary')
+        assert saved.nodes[node]['status'] == ('partial' if partial else 'completed')
 
 
 async def test_all_experiments_demo(tmp_path, settings, monkeypatch):
