@@ -30,8 +30,10 @@ class Providers:
 
     def clean(self, value):
         raw = json.dumps(value, ensure_ascii=False, default=str)
-        if self.settings.openai_api_key:
-            raw = raw.replace(self.settings.openai_api_key, '[REDACTED]')
+        keys = (self.settings.openai_api_key, self.settings.bocha_api_key.strip())
+        for key in sorted(keys, key=len, reverse=True):
+            if key:
+                raw = raw.replace(key, '[REDACTED]')
         return json.loads(raw)
 
     def stats(self):
@@ -167,10 +169,14 @@ class Providers:
         self.emit('tool_started', {'tool': 'search', 'query': query}, node)
         succeeded = False
         sources = []
-        for fetch in (self._search_duckduckgo, self._search_wikivoyage):
+        fetchers = (self._search_duckduckgo, self._search_wikivoyage)
+        if self.settings.bocha_api_key.strip():
+            fetchers = (self._search_bocha, *fetchers)
+        # Reserve 10% of the tool deadline for overhead across attempts.
+        per_source = min(7, self.settings.tool_timeout * 0.9 / len(fetchers))
+        for fetch in fetchers:
             try:
-                # Leave room for the fallback within the registry's tool deadline.
-                async with asyncio.timeout(min(7, self.settings.tool_timeout * 0.45)):
+                async with asyncio.timeout(per_source):
                     sources = await fetch(query)
             except (TimeoutError, httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
                 continue
@@ -193,6 +199,25 @@ class Providers:
                           fetched_at=now(), kind='search', snippet=snippet[:900])
         except ValidationError:
             return None
+
+    async def _search_bocha(self, query: str):
+        r = await self.client.post(
+            'https://api.bochaai.com/v1/web-search',
+            headers={'Authorization': 'Bearer ' + self.settings.bocha_api_key.strip(),
+                     'Content-Type': 'application/json'},
+            json={'query': query, 'summary': True, 'count': 5}, timeout=15)
+        r.raise_for_status()
+        payload = r.json()
+        if payload.get('code') != 200:
+            raise ValueError('bocha search returned non-200 code')
+        items = (payload.get('data') or {}).get('webPages', {}).get('value') or []
+        sources = []
+        for item in items[:5]:
+            source = self._search_source(item.get('name', ''), item.get('url', ''),
+                                         item.get('summary') or item.get('snippet') or '')
+            if source:
+                sources.append(source)
+        return sources
 
     async def _search_duckduckgo(self, query):
         r = await self.client.get('https://html.duckduckgo.com/html/', params={'q': query, 'kl': 'cn-zh'},

@@ -31,7 +31,9 @@ cd ..
 
 演示使用固定样例，不调用模型和在线工具，行程与费用为示意。所有节点状态来自实际执行事件，回放只读取历史事件。演示调用数为零，token 显示“未提供”。
 
-真实生成在项目 `.env` 配置 `OPENAI_BASE_URL`（OpenAI 兼容接口，通常以 `/v1` 结尾）、`OPENAI_MODEL` 和 `OPENAI_API_KEY`，重启后选择“真实生成”。密钥保留在本地/服务器环境；模型需支持足够长的 JSON 输出。CNY 是当前支持的预算币种，预算和活动费用都按全体人员口径计算，费用属于估算而非可预订报价。搜索采用 DuckDuckGo HTML → 中文 Wikivoyage MediaWiki API 双源回退，天气采用 Open-Meteo；工具超时或资料不足时会保留缺项。
+真实生成在项目 `.env` 配置 `OPENAI_BASE_URL`（OpenAI 兼容接口，通常以 `/v1` 结尾）、`OPENAI_MODEL` 和 `OPENAI_API_KEY`，重启后选择“真实生成”。密钥保留在本地/服务器环境；模型需支持足够长的 JSON 输出。CNY 是当前支持的预算币种，预算和活动费用都按全体人员口径计算，费用属于估算而非可预订报价。
+
+可选配置 `BOCHA_API_KEY`。配置后优先使用博查搜索获取中文实时旅行资料。留空、博查请求失败或无结果时，自动依次使用 DuckDuckGo HTML 和中文 Wikivoyage 免费检索。天气采用 Open-Meteo。工具超时或资料不足时会保留缺项。
 
 已完成 `qwen-plus` 四组真实模型前后效果对比验收（3/3 有效行程、30 条真实外部检索来源、上下文压缩消融输入 Token -28.5%、断点续跑外部调用零重复、连续更正局部重算），完整数据见 `docs/live-evaluation-report.md`。
 
