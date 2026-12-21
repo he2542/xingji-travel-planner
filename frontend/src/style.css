@@ -40,6 +40,7 @@
 }
 
 /* 账号与旅程档案 */
+.new-trip+.new-trip{margin-top:10px}
 .topbar-user,.account-switch{display:flex;align-items:center;gap:12px}
 .topbar-user{min-width:0;flex-wrap:wrap;justify-content:flex-end}
 .topbar-user strong{max-width:10em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink);font-size:13px}
