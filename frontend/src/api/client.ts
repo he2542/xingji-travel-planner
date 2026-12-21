@@ -5,6 +5,9 @@ export type AdminUserView = components['schemas']['AdminUserView']
 export type AdminUserPage = components['schemas']['AdminUserPage']
 export type RegisterRequest = components['schemas']['RegisterRequest']
 export type LoginRequest = components['schemas']['LoginRequest']
+export type SendCodeRequest = components['schemas']['SendCodeRequest']
+export type SendCodeResponse = components['schemas']['SendCodeResponse']
+export type CodeLoginRequest = components['schemas']['CodeLoginRequest']
 export type ActivateLiveRequest = components['schemas']['ActivateLiveRequest']
 export type AdminUserUpdateRequest = components['schemas']['AdminUserUpdateRequest']
 export type TravelRequest = components['schemas']['TravelRequest']
@@ -17,13 +20,15 @@ export type Event = components['schemas']['Event']
 export type WorkflowNode = components['schemas']['NodeDefinition']
 export const base = import.meta.env.BASE_URL + 'api/v1'
 export class ApiError extends Error {
-  constructor(message:string, readonly status:number) { super(message) }
+  constructor(message:string, readonly status:number, readonly retryAfter?:number) { super(message) }
 }
 export async function api<T>(path:string, init?:RequestInit):Promise<T>{
   const response = await fetch(base + path, {...init,credentials:'same-origin',headers:{'Content-Type':'application/json', ...init?.headers}})
   if (!response.ok) {
     const data = await response.json().catch(()=>({detail:response.status===429?'请求过于频繁，请稍后再试':'网络请求失败'}))
-    throw new ApiError(typeof data.detail==='string'?data.detail:'请检查日期、人数和预算是否填写正确',response.status)
+    const header=response.status===429?response.headers.get('Retry-After'):null
+    const retryAfter=header && /^\d+$/.test(header) && Number.isSafeInteger(Number(header))?Number(header):undefined
+    throw new ApiError(typeof data.detail==='string'?data.detail:'请检查日期、人数和预算是否填写正确',response.status,retryAfter)
   }
   return response.json()
 }

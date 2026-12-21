@@ -2,16 +2,19 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, ApiError, type UserView, type AuthSessionView, type LoginRequest,
-  type RegisterRequest, type ActivateLiveRequest } from '../api/client'
+  type RegisterRequest, type ActivateLiveRequest, type SendCodeRequest,
+  type SendCodeResponse, type CodeLoginRequest } from '../api/client'
 import { useTasks } from './tasks'
 
 type Mode = 'login' | 'register' | 'activate'
-type Readiness = {live_ready:boolean, invite_code_enabled:boolean}
+type Readiness = {live_ready:boolean, invite_code_enabled:boolean,
+  email_code_enabled?:boolean, email_code_cooldown_seconds?:number}
 
 export const useAuth = defineStore('auth',()=>{
   const tasks=useTasks(), router=useRouter()
   const user=ref<UserView|null>(null), loaded=ref(false)
   const inviteCodeEnabled=ref(false), liveReady=ref(false), loadError=ref('')
+  const emailCodeEnabled=ref(false), emailCodeCooldown=ref(60)
   const modalOpen=ref(false), modalMode=ref<Mode>('login'), modalReason=ref('')
   const adminOpen=ref(false)
   let resolveModal:((success:boolean)=>void)|undefined
@@ -28,6 +31,8 @@ export const useAuth = defineStore('auth',()=>{
     if(ready.status==='fulfilled'){
       liveReady.value=ready.value.live_ready
       inviteCodeEnabled.value=ready.value.invite_code_enabled
+      emailCodeEnabled.value=ready.value.email_code_enabled??false
+      emailCodeCooldown.value=ready.value.email_code_cooldown_seconds??60
     }else loadError.value='服务暂未连接，请稍后重试'
     if(session.status==='fulfilled'){
       user.value=session.value.authenticated?session.value.user??null:null
@@ -65,7 +70,7 @@ export const useAuth = defineStore('auth',()=>{
   async function refreshTasks(){
     if(user.value && await tasks.refresh()===false)expire()
   }
-  async function submitAccount(path:string,body:LoginRequest|RegisterRequest|ActivateLiveRequest){
+  async function submitAccount(path:string,body:LoginRequest|CodeLoginRequest|RegisterRequest|ActivateLiveRequest){
     const controller=new AbortController()
     pendingRequest=controller
     const account=await api<UserView>(path,{method:'POST',body:JSON.stringify(body),signal:controller.signal})
@@ -85,8 +90,15 @@ export const useAuth = defineStore('auth',()=>{
   function login(email:string,password:string){
     return submitAccount('/auth/login',{email,password})
   }
-  function register(email:string,password:string,username='',inviteCode=''){
-    return submitAccount('/auth/register',{email,password,username,invite_code:inviteCode})
+  function sendCode(email:string,purpose:SendCodeRequest['purpose']):Promise<SendCodeResponse>{
+    const body:SendCodeRequest={email,purpose}
+    return api('/auth/send-code',{method:'POST',body:JSON.stringify(body)})
+  }
+  function loginWithCode(email:string,verification_code:string){
+    return submitAccount('/auth/login-code',{email,verification_code})
+  }
+  function register(email:string,password:string,username='',inviteCode='',verificationCode=''){
+    return submitAccount('/auth/register',{email,password,username,invite_code:inviteCode,verification_code:verificationCode})
   }
   function activateLive(inviteCode:string){
     return submitAccount('/auth/activate-live',{invite_code:inviteCode})
@@ -100,6 +112,6 @@ export const useAuth = defineStore('auth',()=>{
     expire()
     if(router.currentRoute.value.params.id)await router.replace('/')
   }
-  return {user,loaded,inviteCodeEnabled,liveReady,loadError,modalOpen,modalMode,modalReason,
-    adminOpen,load,refreshTasks,openAuth,closeAuth,login,register,activateLive,logout,expire}
+  return {user,loaded,inviteCodeEnabled,emailCodeEnabled,emailCodeCooldown,liveReady,loadError,modalOpen,modalMode,modalReason,
+    adminOpen,load,refreshTasks,openAuth,closeAuth,login,sendCode,loginWithCode,register,activateLive,logout,expire}
 })

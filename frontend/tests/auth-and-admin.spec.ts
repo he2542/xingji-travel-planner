@@ -10,12 +10,182 @@ async function mockSession(page:Page,user:UserView|null){
 
 async function authenticate(page:Page,email:string,password:string,register=false){
   const modal=page.getByRole('dialog')
+  await expect(modal.getByRole('button',{name:'验证码登录'})).toHaveCount(0)
   if(register)await modal.getByText(/去注册/).click()
+  await expect(modal.getByLabel('邮箱验证码')).toHaveCount(0)
   await modal.getByLabel('邮箱').fill(email)
   await modal.getByLabel('密码').fill(password)
   if(register)await modal.getByLabel(/昵称/).fill(member.username)
   await modal.getByRole('button',{name:register?'注册':'登录',exact:true}).click()
 }
+
+async function enableCodes(page:Page){
+  await page.route('**/api/v1/readiness',route=>route.fulfill({json:{...readiness,email_code_enabled:true}}))
+  await page.goto('/travel/')
+  await expect(page.locator('.history-login')).toBeAttached()
+  return page.getByRole('dialog')
+}
+
+test('email verification resumes the draft once after registration',async({page})=>{
+  const email=crypto.randomUUID()+'@example.test', password=crypto.randomUUID()
+  const devCode='012345'
+  const sends:unknown[]=[], registrations:unknown[]=[], destinations:string[]=[]
+  await page.route('**/api/v1/auth/send-code',route=>{
+    sends.push(route.request().postDataJSON())
+    return route.fulfill({json:{ok:true,cooldown_seconds:60,expires_in_seconds:600,dev_code:devCode}})
+  })
+  // Check the verification payload here, retaining the local backend's session and task creation.
+  await page.route('**/api/v1/auth/register',route=>{
+    const body=route.request().postDataJSON()
+    registrations.push(body)
+    if(body.verification_code!==devCode)return route.fulfill({status:400,json:{detail:'验证码不正确'}})
+    return route.continue()
+  })
+  page.on('request',request=>{
+    if(request.method()==='POST' && request.url().endsWith('/api/v1/tasks'))
+      destinations.push(request.postDataJSON().destination)
+  })
+  const modal=await enableCodes(page)
+  await page.getByLabel('目的地').fill('苏州')
+  await page.getByRole('button',{name:'开启协作演示'}).click()
+  await modal.getByLabel('邮箱',{exact:true}).fill(email)
+  await modal.getByText(/去注册/).click()
+  const input=modal.getByLabel('邮箱验证码')
+  await expect(input).toBeVisible()
+  await modal.getByRole('button',{name:'获取验证码'}).click()
+  await expect(modal.getByRole('button',{name:/^\d+s 后重发$/})).toBeDisabled()
+  await expect(modal.getByRole('status')).toHaveText('本地开发测试验证码：012345（仅开发模式回显）')
+  expect(sends).toEqual([{email,purpose:'register'}])
+  await modal.getByLabel('密码').fill(password)
+  const submit=modal.getByRole('button',{name:'注册',exact:true})
+  await input.fill('12345')
+  await submit.click()
+  expect(registrations).toHaveLength(0)
+  await input.fill('111111')
+  await submit.click()
+  await expect(modal.getByRole('alert')).toHaveText('验证码不正确')
+  await input.fill(devCode)
+  await submit.click()
+  await expect(page.locator('.task-heading')).toContainText('苏州')
+  await expect(page.locator('.history-item')).toContainText('苏州的旅程')
+  expect(registrations.at(-1)).toEqual({email,password,username:'',invite_code:'',verification_code:devCode})
+  expect(destinations).toEqual(['苏州'])
+})
+
+test('switch to email code login and load the signed-in archive',async({page})=>{
+  await mockSession(page,null)
+  const calls:unknown[]=[]
+  await page.route('**/api/v1/auth/send-code',route=>{
+    calls.push(route.request().postDataJSON())
+    return route.fulfill({json:{ok:true,cooldown_seconds:30,expires_in_seconds:600,dev_code:null}})
+  })
+  await page.route('**/api/v1/auth/login-code',route=>{
+    const body=route.request().postDataJSON()
+    calls.push(body)
+    if(body.verification_code!=='654321')return route.fulfill({status:401,json:{detail:'验证码无效、不正确或已过期'}})
+    return route.fulfill({json:member})
+  })
+  await page.route('**/api/v1/tasks?*',route=>{
+    calls.push('archive')
+    return route.fulfill({json:{items:[{id:'trip',status:'completed',request:{destination:'杭州',start_date:'2027-01-01'}}],total:1}})
+  })
+  const modal=await enableCodes(page)
+  await page.locator('.topbar-user').getByText('登录').click()
+  await expect(modal.getByRole('button',{name:'密码登录'})).toHaveAttribute('aria-pressed','true')
+  await expect(modal.getByLabel('密码')).toBeVisible()
+  await modal.getByLabel('邮箱').fill(member.email)
+  await modal.getByRole('button',{name:'验证码登录'}).click()
+  await expect(modal.getByLabel('密码')).toHaveCount(0)
+  await expect(modal.getByLabel('邮箱',{exact:true})).toHaveValue(member.email)
+  await modal.getByRole('button',{name:'获取验证码'}).click()
+  await expect(modal.getByRole('status')).toHaveText('验证码已发送，请查收邮件。')
+  await expect(modal.getByRole('button',{name:/^(30|29)s 后重发$/})).toBeDisabled()
+  const input=modal.getByLabel('邮箱验证码'), login=modal.getByRole('button',{name:'登录',exact:true})
+  await input.fill('123456')
+  await login.click()
+  await expect(modal.getByRole('alert')).toContainText('验证码无效')
+  await input.fill('654321')
+  await login.click()
+  await expect(modal).toHaveCount(0)
+  await expect(page.locator('.history-item')).toContainText('杭州的旅程')
+  expect(calls).toEqual([{email:member.email,purpose:'login'},{email:member.email,verification_code:'123456'},
+    {email:member.email,verification_code:'654321'},'archive'])
+})
+
+test('mobile code delivery errors, Retry-After and switching methods or purposes',async({page})=>{
+  await mockSession(page,null)
+  await page.setViewportSize({width:320,height:720})
+  await page.clock.install({time:new Date('2026-12-21T08:00:00Z')})
+  await page.clock.pauseAt(new Date('2026-12-21T08:01:00Z'))
+  let sends=0
+  await page.route('**/api/v1/auth/send-code',route=>{
+    sends++
+    if(sends===1)return route.fulfill({status:502,json:{detail:'验证码邮件发送失败，请稍后重试'}})
+    if(sends===2)return route.fulfill({status:429,headers:{'Retry-After':'7'},json:{detail:'验证码发送过于频繁，请稍后重试'}})
+    return route.fulfill({json:{ok:true,cooldown_seconds:60,expires_in_seconds:600,dev_code:'123456'}})
+  })
+  const modal=await enableCodes(page)
+  await page.locator('.topbar-user').getByText('登录').click()
+  const codeLogin=modal.getByRole('button',{name:'验证码登录'})
+  await codeLogin.click()
+  const email=modal.getByLabel('邮箱',{exact:true}), send=modal.getByRole('button',{name:'获取验证码'})
+  await email.fill(member.email)
+  await send.click()
+  await expect(modal.getByRole('alert')).toContainText('验证码邮件发送失败')
+  await send.click()
+  await expect(modal.getByRole('alert')).toContainText('验证码发送过于频繁')
+  await expect(modal.getByRole('button',{name:'7s 后重发'})).toBeDisabled()
+  await page.clock.fastForward(2000)
+  await expect(modal.getByRole('button',{name:'5s 后重发'})).toBeDisabled()
+  await page.clock.fastForward(5000)
+  await expect(send).toBeEnabled()
+  await modal.getByRole('button',{name:'密码登录'}).click()
+  await expect(modal.getByRole('alert')).toHaveCount(0)
+  await codeLogin.click()
+  await send.click()
+  await expect(modal.getByRole('status')).toContainText('123456')
+  expect(await modal.evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true)
+  const field=await modal.getByLabel('邮箱验证码').boundingBox()
+  const button=await modal.getByRole('button',{name:/后重发/}).boundingBox()
+  expect(field!.y).toBe(button!.y)
+  expect(field!.x+field!.width).toBeLessThan(button!.x)
+  await modal.getByText(/去注册/).click()
+  await expect(modal.getByRole('status')).toHaveCount(0)
+  await expect(email).toHaveValue(member.email)
+  await expect(send).toBeEnabled()
+  await send.click()
+  await expect(modal.getByRole('status')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(modal).toHaveCount(0)
+  await page.locator('.topbar-user').getByText('注册').click()
+  await expect(modal.getByRole('status')).toHaveCount(0)
+  await expect(send).toBeEnabled()
+})
+
+test('a late login code cannot overwrite the registration code',async({page})=>{
+  await mockSession(page,null)
+  let releaseLogin!:()=>void
+  const pending=new Promise<void>(resolve=>{releaseLogin=resolve})
+  await page.route('**/api/v1/auth/send-code',async route=>{
+    const login=route.request().postDataJSON().purpose==='login'
+    if(login)await pending
+    await route.fulfill({json:{ok:true,cooldown_seconds:60,expires_in_seconds:600,dev_code:login?'111111':'222222'}})
+  })
+  const modal=await enableCodes(page)
+  await page.locator('.topbar-user').getByText('登录').click()
+  await modal.getByRole('button',{name:'验证码登录'}).click()
+  await modal.getByLabel('邮箱',{exact:true}).fill(member.email)
+  const send=modal.getByRole('button',{name:'获取验证码'})
+  await send.click()
+  await expect(modal.getByRole('button',{name:'发送中…'})).toBeDisabled()
+  await modal.getByText(/去注册/).click()
+  await send.click()
+  await expect(modal.getByRole('status')).toContainText('222222')
+  const finished=page.waitForEvent('requestfinished',r=>r.url().endsWith('/auth/send-code') && r.postDataJSON().purpose==='login')
+  releaseLogin()
+  await finished
+  await expect(modal.getByRole('status')).toContainText('222222')
+})
 
 test('guest draft survives cancellation, registration resumes creation and logout clears the archive',async({page})=>{
   const email=crypto.randomUUID()+'@example.test', password=crypto.randomUUID()

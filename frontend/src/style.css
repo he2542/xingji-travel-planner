@@ -59,6 +59,17 @@ body:has(.account-dialog[open]){overflow:hidden}
 .account-dialog .section-heading h2{margin:6px 0 0;font-size:21px}
 .account-note{font-size:13px;line-height:1.7;color:#587571;margin-bottom:20px}
 .auth-modal{width:396px}
+.auth-modal .mode-switch{margin-bottom:20px;border-radius:24px}
+.auth-modal .mode-switch button{border-radius:20px;font-size:12px;color:#587571}
+.auth-modal .mode-switch button.selected{color:#206e60}
+.auth-modal .field>label{color:#657d77}
+.email-code-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px}
+.email-code-row .secondary{min-width:108px;font-size:12px;color:#267563;background:#f2f8f5;white-space:nowrap;font-variant-numeric:tabular-nums}
+.email-code-row .secondary:enabled:hover{background:#e6f3ee;border-color:#a5cec1}
+.email-code-row .secondary:disabled{opacity:1;color:#627872}
+.email-code-status{padding:8px 10px;background:#f2f8f5;border-radius:6px;color:#426d64;line-height:1.7}
+.email-code-status strong{color:#206e60;letter-spacing:1px}
+.email-code-status span{white-space:nowrap}
 .auth-modal .primary{width:100%;margin-top:8px}
 .auth-modal .primary+.text-button{display:block;margin:14px auto 0}
 .admin-modal{width:900px}
@@ -83,6 +94,8 @@ body:has(.account-dialog[open]){overflow:hidden}
   .topbar-user .small{padding:7px 9px}
   .topbar-user strong{max-width:6em}
   .account-dialog .card{padding:20px}
+  .email-code-row{gap:8px}
+  .email-code-row .secondary{min-width:96px;padding-inline:8px}
   .admin-row{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
   .admin-profile{grid-column:1/-1}
   .account-switch{flex-wrap:wrap}
