@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { member, readiness } from './session'
 import type { CorrectionRecord, Event, Task } from '../src/api/client'
 
 const id='00000000-0000-4000-8000-000000000001'
@@ -31,6 +32,8 @@ test('resume and successive corrections reconnect the same task, while replay st
     const request=route.request(),url=new URL(request.url())
     const path=url.pathname.split('/api/v1')[1]
     apiRequests.push(path)
+    if(path==='/auth/me')return route.fulfill({json:{authenticated:true,user:member}})
+    if(path==='/readiness')return route.fulfill({json:readiness})
     if(path==='/tasks')return route.fulfill({json:{items:[],total:0}})
     if(path==='/workflow')return route.fulfill({json:{nodes:[
       {id:'brief',label:'需求整理',description:'需求',dependencies:[]},

@@ -9,8 +9,9 @@ import { ArrowLeft, ArrowUpRight, Play, Pause, SkipBack, SkipForward, Download, 
 import AgentNode from '../components/AgentNode.vue'
 import { api, ApiError, base, statusText, duration } from '../api/client'
 import type { Task, Event, WorkflowNode, TaskMemory, CorrectionRecord, TaskCorrectionRequest } from '../api/client'
-import { useTasks } from '../stores/tasks'
-const route=useRoute(),router=useRouter(),history=useTasks()
+import { useAuth } from '../stores/auth'
+const route=useRoute(),router=useRouter(),auth=useAuth()
+const missing=ref(false)
 const task=ref<Task|null>(null),events=ref<Event[]>([]),definitions=ref<WorkflowNode[]>([]),error=ref(''),connection=ref('连接中')
 const selected=ref('brief'),drawer=ref(false),tab=ref('workflow'),replay=ref(false),cursor=ref(0),playing=ref(false)
 const memory=ref<TaskMemory|null>(null),memoryUnavailable=ref(false),correction=ref(''),actionError=ref('')
@@ -138,7 +139,10 @@ async function refresh(id:string,g:number){
     readEvents(id,g,version),
     replay.value?null:api<TaskMemory>(`/tasks/${id}/memory`)
       .then(value=>({value,unavailable:false}))
-      .catch(e=>({value:null,unavailable:!(e instanceof ApiError&&e.status===404)})),
+      .catch(e=>{
+        if(e instanceof ApiError && e.status===401)throw e
+        return {value:null,unavailable:!(e instanceof ApiError&&e.status===404)}
+      }),
   ])
   if(g!==generation||version!==refreshVersion)return
   task.value=detail
@@ -151,8 +155,22 @@ async function refresh(id:string,g:number){
   if(!replay.value&&terminal.value&&(!stream||stream.readyState===EventSource.CLOSED||events.value.at(-1)?.type===endType)){
     disconnect()
     connection.value='已同步'
-    void history.refresh().catch(()=>{})
+    void auth.refreshTasks()
   }
+}
+function handleAccessError(e:unknown){
+  if(!(e instanceof ApiError))return false
+  if(e.status===401){
+    auth.expire()
+    return true
+  }
+  if(e.status!==404)return false
+  cleanup()
+  generation++
+  task.value=null
+  missing.value=true
+  error.value='未找到该旅程档案'
+  return true
 }
 async function syncLive(id:string,g:number){
   try{
@@ -160,6 +178,7 @@ async function syncLive(id:string,g:number){
     if(g===generation&&!replay.value&&!terminal.value&&!stream)connect(id,g)
   }catch(e){
     if(g!==generation)return
+    if(handleAccessError(e))return
     if(task.value)connection.value='等待网络恢复'
     else error.value=(e as Error).message
   }
@@ -185,18 +204,24 @@ function connect(id:string,g:number){
   }
   poll=setTimeout(pollLive,4000)
 }
-watch(()=>route.params.id,async value=>{
+watch([()=>route.params.id,()=>auth.loaded,()=>auth.user?.id],async ([value,loaded,userId])=>{
   cleanup()
   const g=++generation,id=String(value)
   task.value=null;events.value=[];memory.value=null;memoryUnavailable.value=false;correction.value=''
+  missing.value=false
   error.value='';actionError.value='';action.value=null;replay.value=route.query.replay==='true';cursor.value=0
   drawer.value=false;selected.value='brief';tab.value='workflow';connection.value='连接中'
+  if(!value || !loaded)return
+  if(!userId){
+    error.value='请先登录后查看你的旅程档案'
+    return
+  }
   try{
     const workflow=await api<{nodes:WorkflowNode[]}>('/workflow')
     if(g!==generation)return
     definitions.value=workflow.nodes
     await syncLive(id,g)
-  }catch(e){if(g===generation)error.value=(e as Error).message}
+  }catch(e){if(g===generation && !handleAccessError(e))error.value=(e as Error).message}
 },{immediate:true})
 onBeforeUnmount(()=>{generation++;cleanup()})
 async function requestRun(kind:'retry'|'resume'|'correct'){
@@ -215,7 +240,7 @@ async function requestRun(kind:'retry'|'resume'|'correct'){
     })
     if(g!==generation)return
     if(kind==='retry'){
-      void history.refresh().catch(()=>{})
+      void auth.refreshTasks()
       await router.push(`/tasks/${next.id}`)
       return
     }
@@ -230,7 +255,7 @@ async function requestRun(kind:'retry'|'resume'|'correct'){
     connect(id,nextGeneration)
     void syncLive(id,nextGeneration)
   }catch(e){
-    if(g===generation)actionError.value=(e as Error).message
+    if(g===generation && !handleAccessError(e))actionError.value=(e as Error).message
   }finally{
     if(g===generation)action.value=null
   }
@@ -240,7 +265,10 @@ function safeUrl(url:string){return /^https?:\/\//i.test(url)?url:'#'}
 </script>
 <template>
 <div class="page task-page">
-  <p v-if="error" class="error-banner" role="alert">{{error}}</p>
+  <p v-if="error" class="error-banner" role="alert">{{error}}
+    <button v-if="!auth.user" class="text-button" @click="auth.openAuth('login',error)">立即登录</button>
+    <RouterLink v-else-if="missing" class="text-button" to="/">返回工作台</RouterLink>
+  </p>
   <div v-if="!task&&!error" class="loading-page">正在读取旅程…</div>
   <template v-if="task">
     <div class="task-heading"><div><RouterLink class="back-link" to="/"><ArrowLeft :size="14"/> 返回工作空间</RouterLink><div class="eyebrow muted">JOURNEY IN THE MAKING</div><h1>{{task.request.destination}}<span>，让旅程有迹可循。</span></h1><p><CalendarDaysIcon :size="14"/>{{task.request.start_date}} — {{task.request.end_date}}<span>·</span>{{task.request.group_size}} 人同行<span>·</span>¥{{task.request.budget_total.toLocaleString()}} 总预算</p></div><div class="task-actions"><span class="mode-tag" :class="task.request.mode">{{task.request.mode==='demo'?'演示样例':'真实生成'}}</span><span class="status-badge" :class="task.status"><span></span>{{statusText[task.status]}}</span></div></div>

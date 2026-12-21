@@ -22,6 +22,11 @@ test('paired replay is read-only, restores cursor, and exposes failures',async({
   await page.reload()
   await expect(page.getByLabel('回放步数')).toHaveText(/^0 \/ /)
   expect(requests).toBe(0)
+  await page.route('**/api/v1/auth/me',route=>route.fulfill({json:{authenticated:false,user:null}}))
+  await page.route('**/api/v1/readiness',route=>route.fulfill({json:{live_ready:false,invite_code_enabled:false}}))
+  await page.getByRole('link',{name:/开启新旅程/}).click()
+  await expect(page.getByText('登录后查看并保存你的旅程档案')).toBeVisible()
+  expect(requests).toBe(2)
 })
 
 test('mobile comparison remains within viewport',async({page})=>{

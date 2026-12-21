@@ -1,6 +1,8 @@
+import { createSession } from './session'
 import { test, expect } from '@playwright/test'
 test('desktop creation, trace, readonly replay, results and export',async({page})=>{
   const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message))
+  await createSession(page)
   await page.goto('/travel/')
   await expect(page.getByRole('heading',{name:'想去哪里走走？'})).toBeVisible()
   await page.screenshot({path:'../outputs/desktop-create.png',fullPage:true})
@@ -34,6 +36,7 @@ test('desktop creation, trace, readonly replay, results and export',async({page}
 })
 test('mobile navigation, stages and details drawer',async({page})=>{
   await page.setViewportSize({width:390,height:844})
+  await createSession(page)
   await page.goto('/travel/')
   await page.screenshot({path:'../outputs/mobile-create.png',fullPage:true})
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBeTruthy()
