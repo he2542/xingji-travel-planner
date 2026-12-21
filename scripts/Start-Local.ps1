@@ -19,7 +19,7 @@ if (-not $SkipInstall) {
 }
 $occupied = Get-NetTCPConnection -LocalPort 8130,5173 -State Listen -ErrorAction SilentlyContinue
 if ($occupied) { throw '8130 或 5173 端口已有服务，请先核对或执行 Stop-Local.ps1' }
-$backend = Start-Process -FilePath $pythonPath -ArgumentList @('-m','uvicorn','app.main:app','--app-dir','backend','--host','127.0.0.1','--port','8130') -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput "$projectRoot\outputs\backend.log" -RedirectStandardError "$projectRoot\outputs\backend-error.log"
+$backend = Start-Process -FilePath $pythonPath -ArgumentList @('-m','uvicorn','app.main:app','--app-dir','backend','--host','127.0.0.1','--port','8130','--no-proxy-headers') -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput "$projectRoot\outputs\backend.log" -RedirectStandardError "$projectRoot\outputs\backend-error.log"
 $nodePath=(Get-Command node.exe).Source
 $frontend = Start-Process -FilePath $nodePath -ArgumentList @('node_modules/vite/bin/vite.js','--host','127.0.0.1') -WorkingDirectory "$projectRoot\frontend" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$projectRoot\outputs\frontend.log" -RedirectStandardError "$projectRoot\outputs\frontend-error.log"
 @(@{id=$backend.Id;started=$backend.StartTime.ToUniversalTime().ToString('o')},@{id=$frontend.Id;started=$frontend.StartTime.ToUniversalTime().ToString('o')}) | ConvertTo-Json | Set-Content -LiteralPath "$projectRoot\outputs\processes.json"

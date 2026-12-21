@@ -7,6 +7,7 @@ from copy import deepcopy
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from auth_helpers import register_owner
 
 from app.config import Settings
 from app.main import create_app
@@ -194,7 +195,7 @@ def test_schema_upgrade_and_partial_upsert(settings):
         db.execute('PRAGMA user_version=1')
     store = Store(settings.database_path)
     with store.connection() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 3
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 4
     assert store.get(task.id).id == task.id and store.get_checkpoint(task.id) is None
     store.save_checkpoint(task.id, state={'outputs': {'brief': {'summary': 'saved'}}}, completed_nodes=['brief'])
     store.save_checkpoint(task.id, stats={'calls': 3})
@@ -237,12 +238,14 @@ def test_recovery_requires_progress(settings, cache):
 
 def test_resume_api_same_task(settings):
     app = create_app(settings)
+    client = TestClient(app)
+    owner = register_owner(client)
     store = app.state.store
-    task = store.create(request('demo'), 'manual', 10)
+    task = store.create(request('demo'), 'manual', 10, user_id=owner)
     store.emit(task.id, 'task_failed', {}, status='failed', error='injected')
-    assert TestClient(app).post(f'/api/v1/tasks/{task.id}/resume').status_code == 409
+    assert client.post(f'/api/v1/tasks/{task.id}/resume').status_code == 409
     store.save_checkpoint(task.id, state={'outputs': {'brief': {'summary': 'saved'}}}, completed_nodes=['brief'])
-    with TestClient(app) as client:
+    with client:
         response = client.post(f'/api/v1/tasks/{task.id}/resume')
         assert response.status_code == 202
         assert response.json()['id'] == task.id and response.json()['status'] == 'queued'
@@ -261,15 +264,16 @@ def test_resume_api_same_task(settings):
 def test_resume_unconfigured_live_and_store_guards(settings):
     settings.openai_api_key = ''
     app = create_app(settings)
+    client = TestClient(app)
+    owner = register_owner(client)
     store = app.state.store
-    task = store.create(request(), 'guards', 10)
+    task = store.create(request(), 'guards', 10, user_id=owner)
     with pytest.raises(ValueError, match='失败'):
         store.resume(task.id)
     store.emit(task.id, 'task_failed', {}, status='failed')
     with pytest.raises(ValueError, match='检查点'):
         store.resume(task.id)
     store.save_checkpoint(task.id, completed_nodes=['brief'])
-    client = TestClient(app)
     assert client.post(f'/api/v1/tasks/{task.id}/resume').status_code == 503
     assert store.get(task.id).status == 'failed'
     assert client.post('/api/v1/tasks/00000000-0000-0000-0000-000000000000/resume').status_code == 404

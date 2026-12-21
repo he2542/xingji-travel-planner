@@ -1,11 +1,61 @@
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Literal
-from pydantic import BaseModel, Field, HttpUrl, model_validator, ConfigDict
+from pydantic import BaseModel, Field, HttpUrl, StrictBool, field_validator, model_validator, ConfigDict
+from .auth import normalize_email, validate_password
 
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+class LoginRequest(BaseModel, extra='forbid'):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128, repr=False)
+
+    _email = field_validator('email')(normalize_email)
+
+
+class RegisterRequest(LoginRequest):
+    password: str = Field(min_length=8, max_length=128, repr=False)
+    username: str = Field(default='', max_length=40)
+    invite_code: str = Field(default='', max_length=128, repr=False)
+
+    _password = field_validator('password')(validate_password)
+
+
+class ActivateLiveRequest(BaseModel, extra='forbid'):
+    invite_code: str = Field(min_length=1, max_length=128, repr=False)
+
+
+class UserView(BaseModel, extra='forbid'):
+    id: str = Field(min_length=1, max_length=64)
+    email: str = Field(min_length=3, max_length=254)
+    username: str = Field(min_length=1, max_length=40)
+    role: Literal['user', 'admin']
+    can_live: bool
+    is_active: bool
+    created_at: str = Field(min_length=1, max_length=64)
+
+
+class AuthSessionView(BaseModel, extra='forbid'):
+    authenticated: bool
+    user: UserView | None = None
+
+
+class AdminUserView(UserView):
+    task_count: int = Field(ge=0)
+    live_today_count: int = Field(ge=0)
+
+
+class AdminUserPage(BaseModel, extra='forbid'):
+    items: list[AdminUserView]
+    total: int = Field(ge=0)
+
+
+class AdminUserUpdateRequest(BaseModel, extra='forbid'):
+    can_live: StrictBool | None = None
+    is_active: StrictBool | None = None
 
 
 class TravelRequest(BaseModel):

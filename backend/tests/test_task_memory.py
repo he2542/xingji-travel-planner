@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import pytest
 from fastapi.testclient import TestClient
+from auth_helpers import register_owner
 
 from app.main import create_app
 from app.memory import affected_nodes, parse_correction_message, merge_correction, extract_changes
@@ -34,8 +35,10 @@ def test_live_consecutive_corrections(settings, network, monkeypatch):
 
     monkeypatch.setattr(Providers, '_model_body', capture)
     app = create_app(settings)
-    client, store = TestClient(app), app.state.store
-    task = store.create(request(), 'memory', 10)
+    client = TestClient(app)
+    owner = register_owner(client)
+    store = app.state.store
+    task = store.create(request(), 'memory', 10, user_id=owner)
     run(store, settings, task.id)
     prefix = f'/api/v1/tasks/{task.id}'
     before = store.get(task.id)
@@ -116,11 +119,13 @@ async def test_demo_actual_constraint_and_service_wakeup(settings, network):
 ])
 def test_dependency_invalidation(settings, network, patch, preserved):
     app = create_app(settings)
+    client = TestClient(app)
+    owner = register_owner(client)
     store = app.state.store
-    task = store.create(request('demo'), 'dependencies', 10)
+    task = store.create(request('demo'), 'dependencies', 10, user_id=owner)
     run(store, settings, task.id)
     before = store.get_checkpoint(task.id)
-    response = TestClient(app).post(f'/api/v1/tasks/{task.id}/correct', json={'patch': patch})
+    response = client.post(f'/api/v1/tasks/{task.id}/correct', json={'patch': patch})
     assert response.status_code == 202, response.text
     cp = store.get_checkpoint(task.id)
     assert set(cp['completed_nodes']) == preserved
@@ -135,12 +140,14 @@ def test_dependency_invalidation(settings, network, patch, preserved):
     {'patch': {'avoid_preferences': '户外'}}, {'patch': {'start_date': 'bad'}}])
 def test_invalid_corrections_atomic(settings, network, body):
     app = create_app(settings)
+    client = TestClient(app)
+    owner = register_owner(client)
     store = app.state.store
-    task = store.create(request('demo'), 'invalid', 10)
+    task = store.create(request('demo'), 'invalid', 10, user_id=owner)
     run(store, settings, task.id)
     before = store.get(task.id).model_dump()
     cp = store.get_checkpoint(task.id)
-    response = TestClient(app).post(f'/api/v1/tasks/{task.id}/correct', json=body)
+    response = client.post(f'/api/v1/tasks/{task.id}/correct', json=body)
     assert response.status_code == 422, response.text
     assert store.get(task.id).model_dump() == before
     assert store.get_checkpoint(task.id) == cp
@@ -150,9 +157,11 @@ def test_invalid_corrections_atomic(settings, network, body):
 @pytest.mark.parametrize('status', ['queued', 'running'])
 def test_running_conflict(settings, network, status):
     app = create_app(settings)
-    task = app.state.store.create(request(), 'running', 10)
+    client = TestClient(app)
+    owner = register_owner(client)
+    task = app.state.store.create(request(), 'running', 10, user_id=owner)
     app.state.store.emit(task.id, 'test', {}, status=status)
-    response = TestClient(app).post(f'/api/v1/tasks/{task.id}/correct', json={'message': '改成三个人'})
+    response = client.post(f'/api/v1/tasks/{task.id}/correct', json={'message': '改成三个人'})
     assert response.status_code == 409
     assert app.state.store.get_memory(task.id).version == 0
     assert not network
@@ -161,9 +170,11 @@ def test_running_conflict(settings, network, status):
 @pytest.mark.parametrize('status', ['partial', 'failed'])
 def test_correction_terminal_without_checkpoint(settings, network, status):
     app = create_app(settings)
-    task = app.state.store.create(request('demo'), status, 10)
+    client = TestClient(app)
+    owner = register_owner(client)
+    task = app.state.store.create(request('demo'), status, 10, user_id=owner)
     app.state.store.emit(task.id, 'test', {}, status=status, error='old error')
-    response = TestClient(app).post(f'/api/v1/tasks/{task.id}/correct', json={'patch': {'group_size': 4}})
+    response = client.post(f'/api/v1/tasks/{task.id}/correct', json={'patch': {'group_size': 4}})
     assert response.status_code == 202 and response.json()['error'] is None
     run(app.state.store, settings, task.id)
     assert app.state.store.get_memory(task.id).version == 1
@@ -209,6 +220,7 @@ def test_transaction_rollback_and_stale_version(settings, network, monkeypatch):
 
 def test_missing_task(settings):
     client = TestClient(create_app(settings))
+    register_owner(client)
     prefix = '/api/v1/tasks/00000000-0000-0000-0000-000000000000'
     assert client.get(prefix + '/memory').status_code == 404
     assert client.post(prefix + '/correct', json={'message': '改成三个人'}).status_code == 404
@@ -266,4 +278,4 @@ def test_schema_upgrade_from_v2(settings):
     assert upgraded.get(task.id).request == task.request
     assert upgraded.get_memory(task.id) == TaskMemory()
     with upgraded.connection() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 3
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 4
