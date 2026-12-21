@@ -11,6 +11,14 @@ def normalize_email(email: str) -> str:
     return email
 
 
+def generate_email_code() -> str:
+    return f'{secrets.randbelow(1_000_000):06d}'
+
+
+def hash_email_code(email: str, purpose: str, code: str) -> str:
+    return hashlib.sha256(f'{purpose}:{normalize_email(email)}:{code.strip()}'.encode()).hexdigest()
+
+
 def validate_password(password: str) -> str:
     if not 8 <= len(password) <= 128 or not password.strip():
         raise ValueError('密码须为 8–128 个字符且不能全为空白')

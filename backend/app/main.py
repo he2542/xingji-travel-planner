@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import json
+import logging
 import re
 import uuid
 from contextlib import ExitStack, asynccontextmanager
@@ -11,17 +12,24 @@ from fastapi.responses import StreamingResponse, Response, JSONResponse
 from starlette.datastructures import MutableHeaders
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
-from .auth import generate_session_token, hash_password, hash_token, verify_password
+from .auth import (generate_email_code, generate_session_token, hash_email_code, hash_password,
+                   hash_token, verify_password)
+from .mailer import MailDeliveryError, send_verification_email
 from .ratelimit import RateLimiter, SSEGuard, client_ip
 from .config import Settings
-from .storage import Store, DailyLimitExceeded, EmailExists, QueueFull, IdempotencyConflict, CorrectionConflict
+from .storage import (Store, DailyLimitExceeded, EmailExists, QueueFull, IdempotencyConflict, CorrectionConflict,
+                      CodeCooldownError, CodeDailyLimitError, InvalidVerificationCode)
 from .service import TaskService
 from .workflow import NODES
 from .providers import Providers, ProviderError
 from .models import (TravelRequest, TaskView, TaskPage, TaskSummaryPage, EventPage, WorkflowView, ParseRequest,
                      ParseResponse, TERMINAL, TaskMemory, TaskCorrectionRequest,
                      RegisterRequest, LoginRequest, ActivateLiveRequest, UserView, AuthSessionView,
+                     SendCodeRequest, SendCodeResponse, CodeLoginRequest,
                      AdminUserView, AdminUserPage, AdminUserUpdateRequest)
+
+
+logger = logging.getLogger(__name__)
 
 
 class GuardedStream(StreamingResponse):
@@ -107,6 +115,7 @@ def create_app(settings: Settings | None = None):
     store = Store(settings.database_path)
     store.bootstrap_accounts(settings)
     store.purge_expired_sessions()
+    store.purge_expired_codes(settings.email_code_cooldown_seconds)
     service = TaskService(store, settings)
 
     @asynccontextmanager
@@ -131,6 +140,9 @@ def create_app(settings: Settings | None = None):
 
     async def auth_limit(request: Request):
         throttle('auth', request.state.ip, settings.auth_rate_limit)
+
+    async def email_code_limit(request: Request):
+        throttle('email_code', request.state.ip, settings.email_code_rate_limit)
 
     async def current_user(request: Request):
         token = request.cookies.get(settings.session_cookie_name)
@@ -175,7 +187,7 @@ def create_app(settings: Settings | None = None):
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, error):
-        # FastAPI's default errors echo invalid input, including passwords and invite codes.
+        # FastAPI's default errors echo invalid input, including credentials and codes.
         if '/api/v1/auth/' in request.url.path or '/api/v1/admin/' in request.url.path:
             return JSONResponse({'detail': '账号信息格式不正确'}, status_code=422)
         return await request_validation_exception_handler(request, error)
@@ -188,10 +200,63 @@ def create_app(settings: Settings | None = None):
     async def me(user=Depends(current_user)):
         return {'authenticated': user is not None, 'user': user}
 
+    def require_email_codes():
+        if not settings.email_code_enabled:
+            raise HTTPException(503, '邮件验证码服务尚未配置')
+
+    def consume_code(email, purpose, code):
+        store.verify_and_consume_email_code(email, purpose, hash_email_code(email, purpose, code),
+                                            max_attempts=settings.email_code_max_attempts)
+
+    @app.post('/api/v1/auth/send-code', response_model=SendCodeResponse, dependencies=[Depends(email_code_limit)])
+    async def send_code(data: SendCodeRequest):
+        require_email_codes()
+        user = store.get_user_by_email(data.email)
+        if data.purpose == 'register':
+            if user:
+                raise HTTPException(409, '该邮箱已注册')
+        elif not user:
+            raise HTTPException(404, '该邮箱尚未注册')
+        elif not user['is_active']:
+            raise HTTPException(403, '账号已禁用')
+
+        code = generate_email_code()
+        try:
+            code_id = store.issue_email_code(
+                data.email, data.purpose, hash_email_code(data.email, data.purpose, code),
+                ttl_seconds=settings.email_code_ttl_seconds, cooldown_seconds=settings.email_code_cooldown_seconds,
+                daily_limit=settings.email_code_daily_limit)
+        except CodeCooldownError as exc:
+            raise HTTPException(429, str(exc), headers={'Retry-After': str(exc.retry_after)}) from None
+        except CodeDailyLimitError:
+            raise HTTPException(429, '今日该邮箱验证码发送已达上限') from None
+
+        dev_code = None
+        if settings.smtp_ready:
+            try:
+                await send_verification_email(settings, data.email, code, data.purpose)
+            except MailDeliveryError:
+                store.revoke_email_code(code_id)
+                raise HTTPException(502, '验证码邮件发送失败，请稍后重试') from None
+        elif settings.email_code_dev_echo:
+            logger.info('开发模式已返回邮箱验证码，用途为 %s', data.purpose)
+            dev_code = code
+        return SendCodeResponse(cooldown_seconds=settings.email_code_cooldown_seconds,
+                                expires_in_seconds=settings.email_code_ttl_seconds, dev_code=dev_code)
+
     @app.post('/api/v1/auth/register', response_model=UserView, status_code=201, dependencies=[Depends(auth_limit)])
     def register(data: RegisterRequest, response: Response):
+        if settings.email_code_enabled and store.get_user_by_email(data.email):
+            raise HTTPException(409, '该邮箱已注册')
         if data.invite_code:
             check_invite(data.invite_code)
+        if settings.email_code_enabled:
+            if not data.verification_code.strip():
+                raise HTTPException(400, '请输入邮箱验证码')
+            try:
+                consume_code(data.email, 'register', data.verification_code)
+            except InvalidVerificationCode as exc:
+                raise HTTPException(400, str(exc)) from None
         try:
             user = store.create_user(data.email, hash_password(data.password), data.username,
                                      can_live=bool(data.invite_code))
@@ -206,6 +271,20 @@ def create_app(settings: Settings | None = None):
             raise HTTPException(401, '邮箱或密码错误')
         if not user['is_active']:
             raise HTTPException(403, '账号已禁用')
+        return sign_in(user, response)
+
+    @app.post('/api/v1/auth/login-code', response_model=UserView, dependencies=[Depends(auth_limit)])
+    def login_code(data: CodeLoginRequest, response: Response):
+        require_email_codes()
+        user = store.get_user_by_email(data.email)
+        if not user:
+            raise HTTPException(401, '邮箱或验证码错误')
+        if not user['is_active']:
+            raise HTTPException(403, '账号已禁用')
+        try:
+            consume_code(data.email, 'login', data.verification_code)
+        except InvalidVerificationCode:
+            raise HTTPException(401, '验证码无效、不正确或已过期') from None
         return sign_in(user, response)
 
     @app.post('/api/v1/auth/logout')
@@ -255,7 +334,9 @@ def create_app(settings: Settings | None = None):
     @app.get('/api/v1/readiness')
     async def readiness():
         return {'live_ready': settings.ready, 'model': settings.openai_model if settings.ready else None,
-                'demo_ready': True, 'invite_code_enabled': bool(settings.live_invite_code.strip())}
+                'demo_ready': True, 'invite_code_enabled': bool(settings.live_invite_code.strip()),
+                'email_code_enabled': settings.email_code_enabled,
+                'email_code_cooldown_seconds': settings.email_code_cooldown_seconds}
 
     @app.get('/api/v1/workflow', response_model=WorkflowView)
     async def workflow():

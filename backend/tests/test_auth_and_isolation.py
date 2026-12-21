@@ -253,7 +253,7 @@ def test_migration_and_bootstrap(settings, version):
     assert store.summaries(user_id=admin['id'])['total'] == 0
     assert store.count_user_live_tasks_today(owner['id']) == 1
     with store.connection() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 4
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 5
         assert [row['name'] for row in db.execute('PRAGMA table_info(tasks)')].count('user_id') == 1
         assert db.execute('PRAGMA foreign_key_check').fetchall() == []
         assert {'tasks_user_created', 'sessions_user', 'sessions_expires'} <= {
