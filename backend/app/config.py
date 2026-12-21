@@ -39,6 +39,27 @@ class Settings(BaseSettings):
     admin_password: str = Field(default='', repr=False)
     admin_name: str = '管理员'
 
+    smtp_host: str = ''
+    smtp_port: int = 465
+    smtp_username: str = ''
+    smtp_password: str = Field(default='', repr=False)
+    smtp_from: str = ''
+    smtp_use_ssl: bool = True
+    email_code_ttl_seconds: int = 600
+    email_code_cooldown_seconds: int = 60
+    email_code_max_attempts: int = 5
+    email_code_rate_limit: int = 6
+    email_code_daily_limit: int = 20
+    email_code_dev_echo: bool = False
+
+    @property
+    def smtp_ready(self) -> bool:
+        return bool(self.smtp_host.strip() and self.smtp_username.strip() and self.smtp_password.strip())
+
+    @property
+    def email_code_enabled(self) -> bool:
+        return self.smtp_ready or self.email_code_dev_echo
+
     @property
     def ready(self):
         return bool(self.openai_api_key.strip() and self.openai_model.strip())

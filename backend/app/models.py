@@ -9,17 +9,45 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-class LoginRequest(BaseModel, extra='forbid'):
+class EmailRequest(BaseModel, extra='forbid'):
     email: str = Field(min_length=3, max_length=254)
-    password: str = Field(min_length=1, max_length=128, repr=False)
 
     _email = field_validator('email')(normalize_email)
+
+
+class SendCodeRequest(EmailRequest):
+    purpose: Literal['register', 'login']
+
+    @field_validator('email')
+    @classmethod
+    def single_recipient(cls, email: str) -> str:
+        # send_message derives the SMTP envelope from the To header.
+        if not email.isprintable() or any(char in email for char in '(),:;<>[]"\\'):
+            raise ValueError('邮箱格式不正确')
+        return email
+
+
+class SendCodeResponse(BaseModel):
+    ok: bool = True
+    cooldown_seconds: int
+    expires_in_seconds: int
+    dev_code: str | None = Field(default=None, repr=False)
+
+
+class CodeLoginRequest(EmailRequest):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    verification_code: str = Field(min_length=6, max_length=12, repr=False)
+
+
+class LoginRequest(EmailRequest):
+    password: str = Field(min_length=1, max_length=128, repr=False)
 
 
 class RegisterRequest(LoginRequest):
     password: str = Field(min_length=8, max_length=128, repr=False)
     username: str = Field(default='', max_length=40)
     invite_code: str = Field(default='', max_length=128, repr=False)
+    verification_code: str = Field(default='', max_length=12, repr=False)
 
     _password = field_validator('password')(validate_password)
 

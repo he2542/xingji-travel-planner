@@ -278,4 +278,4 @@ def test_schema_upgrade_from_v2(settings):
     assert upgraded.get(task.id).request == task.request
     assert upgraded.get_memory(task.id) == TaskMemory()
     with upgraded.connection() as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 4
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 5

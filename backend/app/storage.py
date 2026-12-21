@@ -2,6 +2,8 @@ import json
 import sqlite3
 import uuid
 import hashlib
+import hmac
+import math
 from pathlib import Path
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -10,6 +12,20 @@ from .models import TravelRequest, TaskView, TaskMemory, CorrectionRecord, TERMI
 
 
 class EmailExists(Exception):
+    pass
+
+
+class CodeCooldownError(Exception):
+    def __init__(self, retry_after: int):
+        self.retry_after = retry_after
+        super().__init__('验证码发送过于频繁，请稍后重试')
+
+
+class CodeDailyLimitError(Exception):
+    pass
+
+
+class InvalidVerificationCode(Exception):
     pass
 
 
@@ -47,6 +63,16 @@ class Store:
                 expires_at TEXT NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE);
               CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
               CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires_at);
+              CREATE TABLE IF NOT EXISTS email_codes(
+                id TEXT PRIMARY KEY, email TEXT NOT NULL, purpose TEXT NOT NULL,
+                code_hash TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                expires_at TEXT NOT NULL, consumed_at TEXT, created_at TEXT NOT NULL);
+              CREATE INDEX IF NOT EXISTS email_codes_lookup ON email_codes(email, purpose, created_at DESC);
+              CREATE INDEX IF NOT EXISTS email_codes_expiry ON email_codes(expires_at);
+              CREATE TABLE IF NOT EXISTS expired_code_sends(
+                id TEXT PRIMARY KEY, email TEXT NOT NULL, purpose TEXT NOT NULL, created_at TEXT NOT NULL);
+              CREATE INDEX IF NOT EXISTS expired_sends_email ON expired_code_sends(email);
+              CREATE INDEX IF NOT EXISTS expired_sends_created ON expired_code_sends(created_at);
               CREATE TABLE IF NOT EXISTS tasks(
                 id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL, request TEXT NOT NULL, result TEXT,
@@ -78,7 +104,7 @@ class Store:
             if 'user_id' not in {row['name'] for row in db.execute('PRAGMA table_info(tasks)')}:
                 db.execute('ALTER TABLE tasks ADD COLUMN user_id TEXT REFERENCES users(id)')
             db.execute('CREATE INDEX IF NOT EXISTS tasks_user_created ON tasks(user_id, created_at DESC)')
-            db.execute('PRAGMA user_version=4')
+            db.execute('PRAGMA user_version=5')
 
     @contextmanager
     def connection(self):
@@ -202,6 +228,76 @@ class Store:
     def purge_expired_sessions(self):
         with self.connection() as db:
             return db.execute('DELETE FROM sessions WHERE expires_at<=?', (now(),)).rowcount
+
+    @staticmethod
+    def _purge_expired_codes(db, timestamp, cooldown_seconds):
+        # Expiry must not reset the UTC daily quota or a longer resend cooldown.
+        midnight = timestamp.replace(hour=0, minute=0, second=0, microsecond=0)
+        cutoff = min(midnight, timestamp - timedelta(seconds=cooldown_seconds)).isoformat()
+        db.execute('DELETE FROM expired_code_sends WHERE created_at<?', (cutoff,))
+        db.execute('''INSERT INTO expired_code_sends(id,email,purpose,created_at)
+                      SELECT id,email,purpose,created_at FROM email_codes
+                      WHERE expires_at<=? AND created_at>=?''', (timestamp.isoformat(), cutoff))
+        return db.execute('DELETE FROM email_codes WHERE expires_at<=?', (timestamp.isoformat(),)).rowcount
+
+    def purge_expired_codes(self, cooldown_seconds=60):
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            return self._purge_expired_codes(db, datetime.now(timezone.utc), cooldown_seconds)
+
+    def issue_email_code(self, email, purpose, code_hash, *, ttl_seconds, cooldown_seconds, daily_limit) -> str:
+        email = normalize_email(email)
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            start = datetime.now(timezone.utc)
+            latest, sent = db.execute("""
+                SELECT max(CASE WHEN purpose=? THEN created_at END),
+                       count(CASE WHEN date(created_at)=date('now') THEN 1 END)
+                FROM (SELECT purpose,created_at FROM email_codes WHERE email=?
+                      UNION ALL SELECT purpose,created_at FROM expired_code_sends WHERE email=?)
+            """, (purpose, email, email)).fetchone()
+            if latest:
+                elapsed = (start - datetime.fromisoformat(latest)).total_seconds()
+                if elapsed < cooldown_seconds:
+                    raise CodeCooldownError(retry_after=math.ceil(cooldown_seconds - elapsed))
+            if sent >= daily_limit:
+                raise CodeDailyLimitError()
+
+            self._purge_expired_codes(db, start, cooldown_seconds)
+            db.execute('''UPDATE email_codes SET consumed_at=?
+                          WHERE email=? AND purpose=? AND consumed_at IS NULL''',
+                       (start.isoformat(), email, purpose))
+            code_id = str(uuid.uuid4())
+            expires = start + timedelta(seconds=ttl_seconds)
+            db.execute('''INSERT INTO email_codes(id,email,purpose,code_hash,expires_at,created_at)
+                          VALUES(?,?,?,?,?,?)''',
+                       (code_id, email, purpose, code_hash, expires.isoformat(), start.isoformat()))
+            return code_id
+
+    def revoke_email_code(self, code_id):
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('DELETE FROM email_codes WHERE id=?', (code_id,))
+            db.execute('DELETE FROM expired_code_sends WHERE id=?', (code_id,))
+
+    def verify_and_consume_email_code(self, email, purpose, code_hash, *, max_attempts) -> bool:
+        email = normalize_email(email)
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            timestamp = now()
+            row = db.execute('''SELECT * FROM email_codes
+                                WHERE email=? AND purpose=? AND consumed_at IS NULL
+                                ORDER BY created_at DESC LIMIT 1''', (email, purpose)).fetchone()
+            if not row or row['expires_at'] <= timestamp or row['attempts'] >= max_attempts:
+                raise InvalidVerificationCode('验证码无效或已过期，请重新获取')
+            if hmac.compare_digest(row['code_hash'], code_hash):
+                db.execute('UPDATE email_codes SET consumed_at=? WHERE id=?', (timestamp, row['id']))
+                return True
+            consumed = timestamp if row['attempts'] + 1 >= max_attempts else None
+            db.execute('UPDATE email_codes SET attempts=attempts+1, consumed_at=? WHERE id=?',
+                       (consumed, row['id']))
+        # Raise after committing the failed attempt, otherwise connection() rolls it back.
+        raise InvalidVerificationCode('验证码不正确')
 
     @staticmethod
     def _live_today(db, user_id):
