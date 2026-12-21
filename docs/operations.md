@@ -39,6 +39,35 @@ MAX_REQUEST_BYTES=65536
 - `COOKIE_SECURE=true` 用于 HTTPS。会话 Cookie 带 HttpOnly 和 SameSite=Lax，默认有效期 14 天。本地 HTTP 调试保留 `COOKIE_SECURE=false`。允许来源填完整的协议、主机和可选端口，多个来源用逗号分隔，省略路径。
 - 只有在应用入口限制为可信代理、边缘网关覆盖客户端转发头后，才设置 `TRUST_PROXY_HEADERS=true`。应用优先取 `X-Real-IP`，其次取 `X-Forwarded-For` 首项。前置 CDN 时先限定可信节点并还原访问者地址，否则共享出口会合并计数。
 
+### 邮箱验证码
+
+默认不启用邮箱验证码。后端读取到非空的 `SMTP_HOST`、`SMTP_USERNAME` 和 `SMTP_PASSWORD` 后，注册需验证邮箱，登录可选择密码或验证码。修改环境变量后重启后端，使用 Compose 时重建后端容器。检查 `GET /travel/api/v1/readiness` 的 `email_code_enabled` 和 `email_code_cooldown_seconds`，再用测试邮箱确认收信和登录。
+
+在受保护的后端环境文件中填写服务商提供的 SMTP 主机、登录账号和 SMTP 密码或授权码。`SMTP_FROM` 为服务商允许的发件地址，留空时使用 `SMTP_USERNAME`。
+
+```dotenv
+SMTP_HOST=smtp.example.com
+SMTP_PORT=465
+SMTP_USERNAME=noreply@example.com
+SMTP_PASSWORD=<smtp-secret>
+SMTP_FROM=noreply@example.com
+SMTP_USE_SSL=true
+EMAIL_CODE_DEV_ECHO=false
+```
+
+QQ、163 或企业邮箱需先开通 SMTP，按服务商提供的端口选择连接方式。使用 SSL/TLS 直连时，常用上例的 `SMTP_PORT=465` 和 `SMTP_USE_SSL=true`。使用 STARTTLS 时，设置 `SMTP_PORT=587` 和 `SMTP_USE_SSL=false`，后端会在登录前升级到 TLS。
+
+| 变量及默认值 | 作用 |
+| --- | --- |
+| `EMAIL_CODE_TTL_SECONDS=600` | 验证码有效期为 10 分钟。同一邮箱、同一用途重新发码后，旧码失效 |
+| `EMAIL_CODE_COOLDOWN_SECONDS=60` | 同一邮箱、同一用途两次发码的最短间隔，单位为秒。注册与登录分别计时 |
+| `EMAIL_CODE_MAX_ATTEMPTS=5` | 单个验证码允许的错误次数，达到上限后需重新获取 |
+| `EMAIL_CODE_RATE_LIMIT=6` | 启用请求限流时，每个 IP 每 60 秒最多请求发码 6 次 |
+| `EMAIL_CODE_DAILY_LIMIT=20` | 每个邮箱按 UTC 自然日计算的发码上限，注册与登录共享 |
+| `EMAIL_CODE_DEV_ECHO=false` | 仅限本地无 SMTP 调试。开启后，接口通过 `dev_code` 返回验证码，弹窗直接显示 |
+
+**生产环境严禁开启 `EMAIL_CODE_DEV_ECHO=true`。** SMTP 配置缺失时，开启回显会让请求者直接取得验证码，无需访问收件箱即可登录。
+
 ### 应用层限额
 
 | 变量及默认值 | 计数范围 |
