@@ -47,7 +47,7 @@ def login(client, code, email=EMAIL):
 
 
 def register(client, **extra):
-    return client.post(AUTH + '/register', json={**ACCOUNT, **extra})
+    return client.post(AUTH + '/register', json={**ACCOUNT, 'username': '测试用户', **extra})
 
 
 def wrong(code):

@@ -42,8 +42,8 @@ def app(settings):
     return create_app(settings)
 
 
-def register(client, email=EMAIL, **extra):
-    response = client.post(AUTH + '/register', json={'email': email, 'password': PASSWORD, **extra})
+def register(client, email=EMAIL, username='测试旅人', **extra):
+    response = client.post(AUTH + '/register', json={'email': email, 'password': PASSWORD, 'username': username, **extra})
     assert response.status_code == 201, response.text
     return response.json()
 
@@ -84,7 +84,7 @@ def test_cookie_session_lifecycle_and_conflicts(app):
     store = app.state.store
     anonymous = {'authenticated': False, 'user': None}
     assert c.get(AUTH + '/me').json() == anonymous
-    data = {'email': ' ALICE@example.TEST ', 'password': PASSWORD}
+    data = {'email': ' ALICE@example.TEST ', 'password': PASSWORD, 'username': ' alice '}
     response = c.post(AUTH + '/register', json=data)
     assert response.status_code == 201
     user = response.json()
@@ -115,10 +115,11 @@ def test_cookie_session_lifecycle_and_conflicts(app):
 
 @pytest.mark.parametrize('bad', [
     {'email': 'bad'}, {'password': 'short'}, {'password': ' ' * 10}, {'password': 'a' * 129},
-    {'username': 'a' * 41}, {'role': 'admin'}, {'can_live': True}, {'invite_code': 'a' * 129},
+    {'username': ''}, {'username': '   '}, {'username': 'a' * 41},
+    {'role': 'admin'}, {'can_live': True}, {'invite_code': 'a' * 129},
 ])
 def test_registration_validation_does_not_echo_secrets(app, bad):
-    data = {'email': EMAIL, 'password': PASSWORD, 'invite_code': INVITE, **bad}
+    data = {'email': EMAIL, 'password': PASSWORD, 'username': '测试旅人', 'invite_code': INVITE, **bad}
     response = TestClient(app).post(AUTH + '/register', json=data)
     assert response.status_code == 422
     assert data['password'] not in response.text and data['invite_code'] not in response.text
@@ -148,7 +149,7 @@ def test_invitation_and_live_access(app, monkeypatch):
     c = TestClient(app)
     assert c.get(READY).json()['invite_code_enabled'] is True
     bad = {'invite_code': 'wrong'}
-    assert c.post(AUTH + '/register', json={'email': EMAIL, 'password': PASSWORD, **bad}).status_code == 400
+    assert c.post(AUTH + '/register', json={'email': EMAIL, 'password': PASSWORD, 'username': '测试旅人', **bad}).status_code == 400
     assert c.post(AUTH + '/activate-live', json=bad).status_code == 401
     assert register(c)['can_live'] is False
     assert submit(c).status_code == 202
@@ -389,7 +390,7 @@ def test_auth_write_export_limits(settings):
     register(c)
     limited(login(c))
     limited(c.post(AUTH + '/activate-live', json={'invite_code': INVITE}))
-    limited(c.post(AUTH + '/register', json={'email': 'bob@example.test', 'password': PASSWORD}))
+    limited(c.post(AUTH + '/register', json={'email': 'bob@example.test', 'password': PASSWORD, 'username': 'Bob'}))
     tid = submit(c).json()['id']
     limited(submit(c, 'new'))
     limited(c.post(PARSE, json={'message': '杭州'}))

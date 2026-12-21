@@ -45,11 +45,19 @@ class LoginRequest(EmailRequest):
 
 class RegisterRequest(LoginRequest):
     password: str = Field(min_length=8, max_length=128, repr=False)
-    username: str = Field(default='', max_length=40)
+    username: str = Field(min_length=1, max_length=40)
     invite_code: str = Field(default='', max_length=128, repr=False)
     verification_code: str = Field(default='', max_length=12, repr=False)
 
     _password = field_validator('password')(validate_password)
+
+    @field_validator('username')
+    @classmethod
+    def non_blank_username(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not 1 <= len(cleaned) <= 40:
+            raise ValueError('名字须为 1–40 个字符且不能全为空白')
+        return cleaned
 
 
 class ActivateLiveRequest(BaseModel, extra='forbid'):
