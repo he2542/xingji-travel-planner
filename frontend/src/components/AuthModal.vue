@@ -83,7 +83,7 @@ async function submit(){
         400:needsCode.value?e.message:'邀请码无效，请核对后重试',
         401:needsCode.value?e.message:'邮箱或密码错误，请重新输入',
         409:'该邮箱已注册，请直接登录',
-        422:activating.value?'请检查邀请码格式':codeLogin.value?'请检查邮箱和 6 位验证码格式':'请检查邮箱和密码格式，注册密码需至少 8 位且不能全为空格',
+        422:activating.value?'请检查邀请码格式':codeLogin.value?'请检查邮箱和 6 位验证码格式':'请检查邮箱、名字和密码格式，注册密码需至少 8 位且不能全为空格',
         429:'操作过于频繁，请稍后再试',
       }
       error.value=tips[e.status]||e.message
@@ -122,7 +122,7 @@ async function submit(){
         </div>
         <label v-if="!codeLogin" class="field"><span>密码</span><input v-model="password" type="password" required maxlength="128"
           :minlength="registering?8:1" :placeholder="registering?'至少 8 位':''" :autocomplete="registering?'new-password':'current-password'"></label>
-        <label v-if="registering" class="field"><span>昵称（可选）</span><input v-model.trim="username" maxlength="40" autocomplete="nickname"></label>
+        <label v-if="registering" class="field"><span>名字</span><input v-model.trim="username" required maxlength="40" placeholder="请输入你的名字或昵称" autocomplete="nickname"></label>
       </template>
       <label v-if="activating || (registering && (auth.inviteCodeEnabled || expanded))" class="field">
         <span>邀请码{{activating?'':'（可选）'}}</span>

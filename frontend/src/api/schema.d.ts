@@ -620,10 +620,7 @@ export interface components {
             email: string;
             /** Password */
             password: string;
-            /**
-             * Username
-             * @default
-             */
+            /** Username */
             username: string;
             /**
              * Invite Code

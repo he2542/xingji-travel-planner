@@ -15,7 +15,7 @@ async function authenticate(page:Page,email:string,password:string,register=fals
   await expect(modal.getByLabel('邮箱验证码')).toHaveCount(0)
   await modal.getByLabel('邮箱').fill(email)
   await modal.getByLabel('密码').fill(password)
-  if(register)await modal.getByLabel(/昵称/).fill(member.username)
+  if(register)await modal.getByLabel(/名字|昵称/).fill(member.username)
   await modal.getByRole('button',{name:register?'注册':'登录',exact:true}).click()
 }
 
@@ -57,6 +57,7 @@ test('email verification resumes the draft once after registration',async({page}
   await expect(modal.getByRole('status')).toHaveText('本地开发测试验证码：012345（仅开发模式回显）')
   expect(sends).toEqual([{email,purpose:'register'}])
   await modal.getByLabel('密码').fill(password)
+  await modal.getByLabel('名字').fill('苏州旅人')
   const submit=modal.getByRole('button',{name:'注册',exact:true})
   await input.fill('12345')
   await submit.click()
@@ -68,7 +69,7 @@ test('email verification resumes the draft once after registration',async({page}
   await submit.click()
   await expect(page.locator('.task-heading')).toContainText('苏州')
   await expect(page.locator('.history-item')).toContainText('苏州的旅程')
-  expect(registrations.at(-1)).toEqual({email,password,username:'',invite_code:'',verification_code:devCode})
+  expect(registrations.at(-1)).toEqual({email,password,username:'苏州旅人',invite_code:'',verification_code:devCode})
   expect(destinations).toEqual(['苏州'])
 })
 
@@ -377,7 +378,9 @@ test('login and registration keep validation errors inside the modal',async({pag
   await modal.getByLabel('密码').fill('short')
   expect(await modal.getByLabel('密码').evaluate((el:HTMLInputElement)=>el.validity.tooShort)).toBe(true)
   await modal.getByLabel('密码').fill(crypto.randomUUID())
-  for(const [code,message] of [[409,'该邮箱已注册'],[422,'请检查邮箱和密码格式'],[429,'操作过于频繁']] as const){
+  expect(await modal.getByLabel('名字').evaluate((el:HTMLInputElement)=>el.validity.valueMissing)).toBe(true)
+  await modal.getByLabel('名字').fill('测试旅人')
+  for(const [code,message] of [[409,'该邮箱已注册'],[422,'请检查邮箱、名字和密码格式'],[429,'操作过于频繁']] as const){
     status=code
     await modal.getByRole('button',{name:'注册',exact:true}).click()
     await expect(modal.getByRole('alert')).toContainText(message)
