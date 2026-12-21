@@ -29,12 +29,33 @@ class Providers:
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(settings.model_timeout, connect=10), follow_redirects=False)
 
     def clean(self, value):
-        raw = json.dumps(value, ensure_ascii=False, default=str)
-        keys = (self.settings.openai_api_key, self.settings.bocha_api_key.strip())
-        for key in sorted(keys, key=len, reverse=True):
-            if key:
-                raw = raw.replace(key, '[REDACTED]')
-        return json.loads(raw)
+        keys = (self.settings.openai_api_key, self.settings.bocha_api_key.strip(),
+                self.settings.initial_user_password, self.settings.admin_password,
+                self.settings.live_invite_code.strip())
+        secrets = sorted(filter(None, keys), key=len, reverse=True)
+        sensitive = {'password', 'password_hash', 'invite_code', 'live_invite_code', 'token', 'token_hash',
+                     'authorization', 'cookie', 'admin_password', 'initial_user_password', 'api_key',
+                     'openai_api_key', 'bocha_api_key'}
+
+        def clean_key(key):
+            for secret in keys[:2]:
+                if secret:
+                    key = key.replace(secret, '[REDACTED]')
+            return key
+
+        def redact(item):
+            if isinstance(item, dict):
+                return {clean_key(key): '[REDACTED]' if key.lower() in sensitive else redact(val)
+                        for key, val in item.items()}
+            if isinstance(item, list):
+                return [redact(val) for val in item]
+            if isinstance(item, str):
+                for secret in secrets:
+                    item = item.replace(secret, '[REDACTED]')
+            return item
+
+        # Numeric invitation codes must not rewrite JSON numbers or break serialization.
+        return redact(json.loads(json.dumps(value, ensure_ascii=False, default=str)))
 
     def stats(self):
         return {'model_calls': self.calls, 'search_calls': self.searches,

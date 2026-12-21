@@ -4,6 +4,7 @@ from datetime import date
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from auth_helpers import register_owner
 from app.config import Settings
 from app.main import create_app
 from app.models import TravelRequest, PlanResult, validate_plan
@@ -34,6 +35,7 @@ def complete(client, task_id):
 
 def test_demo_end_to_end_and_replay_reads(settings):
     with TestClient(create_app(settings)) as c:
+        register_owner(c)
         response = c.post('/api/v1/tasks', headers={'Idempotency-Key': 'a'}, json=payload())
         assert response.status_code == 202
         tid = response.json()['id']
@@ -71,6 +73,7 @@ def test_demo_end_to_end_and_replay_reads(settings):
                                       {'end_date': '2027-01-10'}, {'start_date': 'bad'}, {'budget_total': -1}, {'destination': '  '}])
 def test_request_validation(settings, change):
     with TestClient(create_app(settings)) as c:
+        register_owner(c)
         assert c.post('/api/v1/tasks', headers={'Idempotency-Key': 'invalid'}, json=payload(**change)).status_code == 422
 
 
@@ -95,6 +98,7 @@ def test_idempotency_queue_and_recovery(settings):
 
 def test_origins_readiness_missing_and_parse(settings):
     with TestClient(create_app(settings)) as c:
+        register_owner(c)
         assert c.post('/api/v1/tasks', headers={'Origin': 'https://evil.example', 'Idempotency-Key': 'x'}, json=payload()).status_code == 403
         assert c.post('/api/v1/tasks', headers={'Sec-Fetch-Site': 'cross-site', 'Idempotency-Key': 'x'}, json=payload()).status_code == 403
         assert c.post('/api/v1/tasks', headers={'Idempotency-Key': 'live'}, json=payload(mode='live')).status_code == 503

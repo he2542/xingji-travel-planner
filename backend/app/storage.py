@@ -4,7 +4,17 @@ import uuid
 import hashlib
 from pathlib import Path
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from .auth import default_username, hash_password, normalize_email
 from .models import TravelRequest, TaskView, TaskMemory, CorrectionRecord, TERMINAL, now
+
+
+class EmailExists(Exception):
+    pass
+
+
+class DailyLimitExceeded(Exception):
+    pass
 
 
 class QueueFull(Exception):
@@ -26,6 +36,17 @@ class Store:
         with self.connection() as db:
             db.executescript('''
               PRAGMA journal_mode=WAL;
+              BEGIN IMMEDIATE;
+              CREATE TABLE IF NOT EXISTS users(
+                id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, username TEXT NOT NULL,
+                password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user',
+                can_live INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+              CREATE TABLE IF NOT EXISTS sessions(
+                token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE);
+              CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+              CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires_at);
               CREATE TABLE IF NOT EXISTS tasks(
                 id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL, request TEXT NOT NULL, result TEXT,
@@ -53,8 +74,11 @@ class Store:
                 memory TEXT NOT NULL DEFAULT '{}',
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY(task_id) REFERENCES tasks(id));
-              PRAGMA user_version=3;
             ''')
+            if 'user_id' not in {row['name'] for row in db.execute('PRAGMA table_info(tasks)')}:
+                db.execute('ALTER TABLE tasks ADD COLUMN user_id TEXT REFERENCES users(id)')
+            db.execute('CREATE INDEX IF NOT EXISTS tasks_user_created ON tasks(user_id, created_at DESC)')
+            db.execute('PRAGMA user_version=4')
 
     @contextmanager
     def connection(self):
@@ -70,27 +94,155 @@ class Store:
         finally:
             db.close()
 
+    @staticmethod
+    def _insert_user(db, email, password_hash, username, role, can_live):
+        uid, timestamp = str(uuid.uuid4()), now()
+        row = db.execute('''INSERT INTO users(id,email,username,password_hash,role,can_live,created_at,updated_at)
+                            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(email) DO NOTHING RETURNING *''',
+                         (uid, email, default_username(email, username), password_hash,
+                          role, can_live, timestamp, timestamp)).fetchone()
+        if not row:
+            raise EmailExists()
+        return dict(row)
+
+    def bootstrap_accounts(self, settings):
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+
+            def ensure(email, password, name, role):
+                if not email.strip() or not password.strip():
+                    return None
+                email = normalize_email(email)
+                row = db.execute('SELECT id FROM users WHERE email=?', (email,)).fetchone()
+                if not row:
+                    return self._insert_user(db, email, hash_password(password), name, role, True)['id']
+                if role == 'admin':
+                    db.execute("""UPDATE users SET role='admin',can_live=1,is_active=1,updated_at=?
+                                  WHERE id=? AND (role!='admin' OR can_live=0 OR is_active=0)""",
+                               (now(), row['id']))
+                else:
+                    db.execute('UPDATE users SET can_live=1,updated_at=? WHERE id=? AND can_live=0', (now(), row['id']))
+                return row['id']
+
+            admin = ensure(settings.admin_email, settings.admin_password, settings.admin_name, 'admin')
+            owner = ensure(settings.initial_user_email, settings.initial_user_password,
+                           settings.initial_user_name, 'user')
+            if not settings.initial_user_email.strip():
+                owner = admin
+            if owner:
+                db.execute('UPDATE tasks SET user_id=? WHERE user_id IS NULL', (owner,))
+
+    def create_user(self, email, password_hash, username, role='user', can_live=False) -> dict:
+        with self.connection() as db:
+            return self._insert_user(db, normalize_email(email), password_hash, username, role, can_live)
+
+    def get_user_by_email(self, email):
+        with self.connection() as db:
+            row = db.execute('SELECT * FROM users WHERE email=?', (normalize_email(email),)).fetchone()
+            return dict(row) if row else None
+
+    def get_user_by_id(self, user_id):
+        with self.connection() as db:
+            row = db.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def _users(db, user_id=None):
+        where = 'WHERE u.id=?' if user_id is not None else ''
+        rows = db.execute(f'''SELECT u.id,u.email,u.username,u.role,u.can_live,u.is_active,u.created_at,
+                              count(t.id) AS task_count,
+                              count(CASE WHEN date(t.created_at)=date('now')
+                                    AND json_extract(t.request,'$.mode')='live' THEN 1 END) AS live_today_count
+                              FROM users u LEFT JOIN tasks t ON t.user_id=u.id {where}
+                              GROUP BY u.id ORDER BY u.created_at ASC''',
+                          (user_id,) if user_id is not None else ())
+        return [dict(row) for row in rows]
+
+    def list_users(self):
+        with self.connection() as db:
+            return self._users(db)
+
+    def update_user(self, user_id, *, can_live=None, is_active=None):
+        with self.connection() as db:
+            result = db.execute('''UPDATE users SET can_live=coalesce(?,can_live),
+                                   is_active=coalesce(?,is_active),updated_at=? WHERE id=?''',
+                                (can_live, is_active, now(), user_id))
+            if not result.rowcount:
+                raise KeyError('用户不存在')
+            if is_active is not None and not is_active:
+                db.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
+            return self._users(db, user_id)[0]
+
+    def create_session(self, user_id, token_hash, ttl_days):
+        start = datetime.now(timezone.utc)
+        expires = start + timedelta(days=ttl_days)
+        with self.connection() as db:
+            db.execute('DELETE FROM sessions WHERE expires_at<=?', (start.isoformat(),))
+            result = db.execute('''INSERT INTO sessions(token_hash,user_id,created_at,expires_at)
+                                   SELECT ?,id,?,? FROM users WHERE id=? AND is_active=1''',
+                                (token_hash, start.isoformat(), expires.isoformat(), user_id))
+            return result.rowcount == 1
+
+    def get_session_user(self, token_hash):
+        with self.connection() as db:
+            row = db.execute('''SELECT u.id,u.email,u.username,u.role,u.can_live,u.is_active,u.created_at
+                                FROM sessions s JOIN users u ON s.user_id=u.id
+                                WHERE s.token_hash=? AND s.expires_at>? AND u.is_active=1''',
+                             (token_hash, now())).fetchone()
+            return dict(row) if row else None
+
+    def delete_session(self, token_hash):
+        with self.connection() as db:
+            db.execute('DELETE FROM sessions WHERE token_hash=?', (token_hash,))
+
+    def delete_user_sessions(self, user_id):
+        with self.connection() as db:
+            db.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
+
+    def purge_expired_sessions(self):
+        with self.connection() as db:
+            return db.execute('DELETE FROM sessions WHERE expires_at<=?', (now(),)).rowcount
+
+    @staticmethod
+    def _live_today(db, user_id):
+        return db.execute("""SELECT count(*) FROM tasks WHERE user_id=? AND date(created_at)=date('now')
+                             AND json_extract(request,'$.mode')='live'""", (user_id,)).fetchone()[0]
+
+    def count_user_live_tasks_today(self, user_id) -> int:
+        with self.connection() as db:
+            return self._live_today(db, user_id)
+
     def _event(self, db, task_id, event_type, data, node_id=None, attempt=1):
         db.execute('INSERT INTO events(task_id,node_id,attempt,type,timestamp,data) VALUES(?,?,?,?,?,?)',
                    (task_id, node_id, attempt, event_type, now(), json.dumps(data, ensure_ascii=False)))
 
-    def create(self, request: TravelRequest, key: str, limit: int, parent_id=None):
+    def create(self, request: TravelRequest, key: str, limit: int, parent_id=None, user_id=None,
+               *, live_daily_limit=None):
         raw = request.model_dump_json()
         fingerprint = hashlib.sha256(raw.encode()).hexdigest()
+        if user_id is not None:
+            key = f'{user_id}:{key}'
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT id,request_hash FROM tasks WHERE idem=?', (key,)).fetchone()
+            row = db.execute('SELECT * FROM tasks WHERE idem=?', (key,)).fetchone()
             if row:
-                if row['request_hash'] != fingerprint:
+                if row['user_id'] != user_id or row['request_hash'] != fingerprint:
                     raise IdempotencyConflict()
-                return self.get(row['id'])
+                return self.decode(row)
+            if user_id is not None and parent_id is not None:
+                self._owned_row(db, parent_id, user_id)
+            if user_id is not None and request.mode == 'live' and live_daily_limit is not None:
+                role = db.execute('SELECT role FROM users WHERE id=?', (user_id,)).fetchone()
+                if role and role['role'] != 'admin' and self._live_today(db, user_id) >= live_daily_limit:
+                    raise DailyLimitExceeded()
             if db.execute("SELECT count(*) FROM tasks WHERE status='queued'").fetchone()[0] >= limit:
                 raise QueueFull()
             task_id, timestamp = str(uuid.uuid4()), now()
-            db.execute('INSERT INTO tasks(id,status,created_at,updated_at,request,idem,request_hash,parent_id) VALUES(?,?,?,?,?,?,?,?)',
-                       (task_id, 'queued', timestamp, timestamp, raw, key, fingerprint, parent_id))
+            db.execute('''INSERT INTO tasks(id,status,created_at,updated_at,request,idem,request_hash,parent_id,user_id)
+                          VALUES(?,?,?,?,?,?,?,?,?)''',
+                       (task_id, 'queued', timestamp, timestamp, raw, key, fingerprint, parent_id, user_id))
             self._event(db, task_id, 'task_queued', {'status': 'queued'})
-        return self.get(task_id)
+        return self.get(task_id, user_id)
 
     @staticmethod
     def decode(row):
@@ -101,26 +253,43 @@ class Store:
             d[name] = json.loads(d[name]) if d[name] else None
         return TaskView.model_validate(d)
 
-    def get(self, task_id):
-        with self.connection() as db:
-            return self.decode(db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone())
+    @staticmethod
+    def _owned_row(db, task_id, user_id):
+        if user_id is None:
+            row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+        else:
+            row = db.execute('SELECT * FROM tasks WHERE id=? AND user_id=?', (task_id, user_id)).fetchone()
+        if row is None:
+            raise KeyError('任务不存在')
+        return row
 
-    def listing(self, offset=0, limit=20):
+    def get(self, task_id, user_id=None):
         with self.connection() as db:
-            total = db.execute('SELECT count(*) FROM tasks').fetchone()[0]
-            rows = db.execute('SELECT * FROM tasks ORDER BY created_at DESC LIMIT ? OFFSET ?', (limit, offset)).fetchall()
+            return self.decode(self._owned_row(db, task_id, user_id))
+
+    def _page(self, columns, offset, limit, user_id):
+        where = 'WHERE user_id=?' if user_id is not None else ''
+        args = (user_id,) if user_id is not None else ()
+        with self.connection() as db:
+            total = db.execute(f'SELECT count(*) FROM tasks {where}', args).fetchone()[0]
+            rows = db.execute(f'SELECT {columns} FROM tasks {where} ORDER BY created_at DESC LIMIT ? OFFSET ?',
+                              (*args, limit, offset)).fetchall()
+        return rows, total
+
+    def listing(self, offset=0, limit=20, user_id=None):
+        rows, total = self._page('*', offset, limit, user_id)
         return {'items': [self.decode(r) for r in rows], 'total': total}
 
-    def events(self, task_id, after=0, limit=500):
+    def events(self, task_id, after=0, limit=500, user_id=None):
         with self.connection() as db:
+            if user_id is not None:
+                self._owned_row(db, task_id, user_id)
             rows = db.execute('SELECT * FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?', (task_id, after, limit)).fetchall()
         return [{**dict(r), 'data': json.loads(r['data'])} for r in rows]
 
-    def summaries(self, offset=0, limit=20):
-        with self.connection() as db:
-            total=db.execute('SELECT count(*) FROM tasks').fetchone()[0]
-            rows=db.execute('SELECT id,status,created_at,request FROM tasks ORDER BY created_at DESC LIMIT ? OFFSET ?', (limit,offset)).fetchall()
-        return {'items':[{**dict(r),'request':json.loads(r['request'])} for r in rows], 'total':total}
+    def summaries(self, offset=0, limit=20, user_id=None):
+        rows, total = self._page('id,status,created_at,request', offset, limit, user_id)
+        return {'items': [{**dict(r), 'request': json.loads(r['request'])} for r in rows], 'total': total}
 
     def emit(self, task_id, event_type, data, node_id=None, attempt=1, *, status=None,
              result=None, sources=None, stats=None, error=None, node_patch=None, checkpoint: dict | None = None):
@@ -159,8 +328,10 @@ class Store:
             self._save_checkpoint(db, task_id, state=state, completed_nodes=completed_nodes,
                                   sources=sources, tool_cache=tool_cache, stats=stats)
 
-    def get_checkpoint(self, task_id) -> dict | None:
+    def get_checkpoint(self, task_id, user_id=None) -> dict | None:
         with self.connection() as db:
+            if user_id is not None:
+                self._owned_row(db, task_id, user_id)
             row = db.execute('SELECT * FROM checkpoints WHERE task_id=?', (task_id,)).fetchone()
         if row is None:
             return None
@@ -169,18 +340,18 @@ class Store:
             result[field] = json.loads(result[field])
         return result
 
-    def get_memory(self, task_id) -> TaskMemory:
+    def get_memory(self, task_id, user_id=None) -> TaskMemory:
         with self.connection() as db:
+            if user_id is not None:
+                self._owned_row(db, task_id, user_id)
             row = db.execute('SELECT memory FROM task_memories WHERE task_id=?', (task_id,)).fetchone()
         return TaskMemory.model_validate_json(row['memory']) if row else TaskMemory()
 
     def apply_correction(self, task_id, new_request: TravelRequest, memory: TaskMemory,
-                         invalidated_nodes: list[str], changes: dict, message: str) -> TaskView:
+                         invalidated_nodes: list[str], changes: dict, message: str, user_id=None) -> TaskView:
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if row is None:
-                raise KeyError(task_id)
+            row = self._owned_row(db, task_id, user_id)
             if row['status'] not in TERMINAL:
                 raise CorrectionConflict('只有已完成、部分完成或失败的任务可以更正')
             previous = db.execute('SELECT memory FROM task_memories WHERE task_id=?', (task_id,)).fetchone()
@@ -216,21 +387,19 @@ class Store:
                 self._save_checkpoint(db, task_id, state=state,
                                       completed_nodes=[n for n in json.loads(cp['completed_nodes']) if n not in invalid])
             self._event(db, task_id, 'memory_updated', updated_memory.history[-1].model_dump(mode='json'))
-        return self.get(task_id)
+        return self.get(task_id, user_id)
 
-    def resume(self, task_id):
+    def resume(self, task_id, user_id=None):
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if row is None:
-                raise KeyError(task_id)
+            row = self._owned_row(db, task_id, user_id)
             if row['status'] != 'failed':
                 raise ValueError('只有失败任务可以断点恢复')
             if not db.execute('SELECT 1 FROM checkpoints WHERE task_id=?', (task_id,)).fetchone():
                 raise ValueError('任务没有检查点')
             db.execute("UPDATE tasks SET status='queued',error=NULL,updated_at=? WHERE id=?", (now(), task_id))
             self._event(db, task_id, 'task_resumed_queued', {'status': 'queued'})
-        return self.get(task_id)
+        return self.get(task_id, user_id)
 
     def next_queued(self):
         with self.connection() as db:

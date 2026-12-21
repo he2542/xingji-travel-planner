@@ -33,24 +33,25 @@ class TaskService:
             else:
                 await self.wake.wait()
 
-    def create(self, request, key, parent_id=None):
-        task = self.store.create(request, key, self.settings.queue_limit, parent_id)
+    def create(self, request, key, parent_id=None, user_id=None):
+        task = self.store.create(request, key, self.settings.queue_limit, parent_id, user_id=user_id,
+                                 live_daily_limit=self.settings.live_daily_limit)
         self.wake.set()
         return task
 
-    def resume(self, task_id):
-        task = self.store.resume(task_id)
+    def resume(self, task_id, user_id=None):
+        task = self.store.resume(task_id, user_id=user_id)
         self.wake.set()
         return task
 
-    async def correct(self, task_id, correction):
-        task = self.store.get(task_id)
+    async def correct(self, task_id, correction, user_id=None):
+        task = self.store.get(task_id, user_id=user_id)
         if task.status not in TERMINAL:
             raise CorrectionConflict('只有已完成、部分完成或失败的任务可以更正')
-        memory = self.store.get_memory(task_id)
+        memory = self.store.get_memory(task_id, user_id=user_id)
         changes = await extract_changes(correction, task.request, self.settings)
         request, memory = merge_correction(task.request, memory, changes)
         task = self.store.apply_correction(task_id, request, memory, affected_nodes(set(changes)),
-                                           changes, correction.message)
+                                           changes, correction.message, user_id=user_id)
         self.wake.set()
         return task
