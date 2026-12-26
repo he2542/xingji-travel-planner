@@ -54,6 +54,7 @@ cd ..
 - 模型驱动工具与 MCP：`advisor`/`budget` 通过 Function Calling 受控循环按需调用 `search_travel_info`、`get_weather_forecast`、`check_budget_allocation`，带参数校验、超时与配额拦截及并发天气缓存；同一套工具契约同时通过标准 JSON-RPC 2.0 stdio MCP 服务（`python -m app.mcp_server`）暴露给独立客户端，详见 `docs/mcp-tools.md`。
 - 检查点恢复与结构化任务记忆：节点完成与工具缓存原子落盘，服务重启后自动从断点续跑且外部动作零重复，并支持 `POST /api/v1/tasks/{task_id}/resume`；终态任务支持连续自然语言/结构化更正（`POST /correct`、`GET /memory`），按 DAG 依赖仅失效受影响节点原位重算，详见 `docs/task-memory.md`。
 - 上下文选择与压缩：各节点按职责投影必要状态、相关证据与硬约束，减少输入并完整保留日期、人数、预算与用户更正，详见 `docs/context-selection.md`。
+- 全链路可观测（Langfuse）：按任务追踪工作流节点、模型和工具调用，自动记录行程有效性、修订触发情况、警告数与上下文节省比例，配置详见 `docs/operations.md`。
 - 任务总时限十分钟，单次模型调用一百八十秒，单次工具调用十五秒，最多二十次模型调用/十二次搜索，临时模型网络错误重试一次，重试计入同一任务额度。token 仅记录接口实际返回值，调用失败造成未知用量时保留未提供。
 - 回放是事件的客户端重建，不重跑模型。浏览器断开不停止任务；重试创建关联的新任务，断点续跑与任务更正保持原任务 ID。
 
