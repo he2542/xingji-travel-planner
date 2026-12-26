@@ -243,18 +243,26 @@ def test_v1_skips_extended_rules(plan, trip, source):
 def test_patch_restricts_dates_and_optional_fields(plan):
     first, second = plan.days
     allowed = {str(second.date)}
+    extra = second.model_copy(deep=True)
+    extra.date += timedelta(days=1)
     with pytest.raises(ValueError, match='范围'):
+        apply_plan_patch(plan, PlanPatch(days=[extra]), allowed)
+    with pytest.raises(ValueError, match='目标日期'):
         apply_plan_patch(plan, PlanPatch(days=[first]), allowed)
     with pytest.raises(ValueError, match='重复'):
         apply_plan_patch(plan, PlanPatch(days=[second, second]), allowed)
     plan.warnings, plan.local_tips = ['旧告警'], ['旧建议']
-    patch = PlanPatch(days=[second.model_copy(deep=True)], summary='新简介', warnings=[])
-    patch.days[0].activities[0].cost = 30
+    # 模型若顺手多吐了未出错日期，应忽略非目标日期并确保原日期逐字段零改动。
+    touched_first = first.model_copy(deep=True)
+    touched_first.title = '被模型误改的第一天'
+    patched_second = second.model_copy(deep=True)
+    patched_second.activities[0].cost = 30
+    patch = PlanPatch(days=[touched_first, patched_second], summary='新简介', warnings=[])
     merged = apply_plan_patch(plan, patch, allowed)
     assert merged.days[0] == first
     assert merged.total_cost == merged.days[1].estimated_cost == 30
     assert merged.summary == '新简介' and merged.warnings == [] and merged.local_tips == ['旧建议']
-    assert plan.warnings == ['旧告警'] and plan.total_cost == patch.days[0].estimated_cost == 0
+    assert plan.warnings == ['旧告警'] and plan.total_cost == patched_second.estimated_cost == 0
 
 
 @pytest.fixture

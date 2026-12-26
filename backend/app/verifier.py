@@ -82,11 +82,16 @@ def apply_plan_patch(plan: PlanResult, patch: PlanPatch, allowed_dates: set[str]
     original_dates = {str(day.date) for day in plan.days}
     for day in patch.days:
         date = str(day.date)
-        if date not in allowed_dates or date not in original_dates:
+        if date not in original_dates:
             raise ValueError(f'补丁日期超出允许范围：{date}')
+        if date not in allowed_dates:
+            # 模型常习惯性回吐整份多日行程，程序层忽略非目标日期以保证未出错日期零改动。
+            continue
         if date in replacements:
             raise ValueError(f'补丁日期重复：{date}')
         replacements[date] = day
+    if not replacements:
+        raise ValueError('补丁未包含任何允许修订的目标日期')
 
     # 合并时沿用原行程顺序，深拷贝由 deterministic_fix 统一执行。
     merged = plan.model_copy()

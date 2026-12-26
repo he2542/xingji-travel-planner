@@ -43,7 +43,7 @@ cd ..
 
 可选配置 `BOCHA_API_KEY`。配置后优先使用博查搜索获取中文实时旅行资料。留空、博查请求失败或无结果时，自动依次使用 DuckDuckGo HTML 和中文 Wikivoyage 免费检索。天气采用 Open-Meteo。工具超时或资料不足时会保留缺项。
 
-已完成 `qwen-plus` 四组真实模型前后效果对比验收（3/3 有效行程、30 条真实外部检索来源、上下文压缩消融输入 Token -28.5%、断点续跑外部调用零重复、连续更正局部重算），完整数据见 `docs/live-evaluation-report.md`。
+已完成 `qwen-plus` 四组真实模型前后效果对比验收（3/3 有效行程、30 条真实外部检索来源、上下文压缩消融输入 Token -28.5%、断点续跑外部调用零重复、连续更正局部重算），完整数据见 `docs/live-evaluation-report.md`；结构化 Verifier、确定性 0ms 自修、按天局部补丁与 Langfuse 配对对照实测见 `docs/verifier-evaluation-report.md`。
 
 ## 架构
 
