@@ -273,7 +273,7 @@ async def test_live_workflow_warning_status(settings, monkeypatch, case):
             result = plan_for(req.model_dump(mode='json'), sids)
             result.update(local_tips=tips, warnings=[warning] if case == 'warning' else [])
             if case == 'invalid_plan':
-                result['total_cost'] += 10
+                result['days'][0]['activities'][0]['end'] = '09:00'
         return {'content': json.dumps(result)}
 
     configure_transport(monkeypatch, respond)

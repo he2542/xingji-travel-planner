@@ -312,7 +312,8 @@ async def test_restart_reuses_itinerary_and_repair(settings, network, monkeypatc
 
     async def invalid_plan(self, state):
         update = await original_itinerary(self, state)
-        update['result']['total_cost'] += 1
+        for day in update['result']['days']:
+            day['activities'][0]['end'] = '09:00'
         return update
 
     async def crash(self, state):

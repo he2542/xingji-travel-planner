@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from app.context import (core_constraints, build_advisor_context, build_budget_context,
-                         build_itinerary_context, build_repair_context)
+                         build_itinerary_context, build_patch_repair_context, build_repair_context)
 from app.memory import merge_correction, affected_nodes
 from app.models import TravelRequest, TaskMemory, Source, validate_plan
 from app.storage import Store
@@ -51,6 +51,18 @@ def contexts(inputs):
                 budget=build_budget_context(request, memory, outputs),
                 itinerary=build_itinerary_context(request, memory, outputs, sources),
                 repair=build_repair_context(request, memory, plan, ['费用加总错误'], sources))
+
+
+def test_patch_metrics_use_full_repair_baseline(inputs):
+    request, memory, _, sources, plan = inputs
+    issues = [{'code': 'TIME_OVERLAP', 'message': '活动时间重叠', 'day_index': 1}]
+    _, full = build_repair_context(request, memory, plan, ['活动时间重叠'], sources)
+    selected, metrics = build_patch_repair_context(request, memory, plan, issues, ['2026-12-11'], sources)
+    assert metrics['raw_chars'] == full['raw_chars']
+    assert metrics['selected_chars'] == len(json.dumps(selected, ensure_ascii=False, default=str))
+    assert selected['violations'] == issues
+    selected['target_days'][0]['activities'].clear()
+    assert plan['days'][1]['activities']
 
 
 @pytest.mark.parametrize('node', ['advisor', 'budget', 'itinerary', 'repair'])
@@ -146,7 +158,8 @@ async def test_live_wire_context_repair_and_corrections(settings, monkeypatch, i
             assert context['constraints']['special_requirements'] == request.special_requirements
             result = deepcopy(plan)
             if node == 'itinerary' or repair_failure:
-                result['total_cost'] += 1
+                for day in result['days']:
+                    day['activities'][0]['end'] = '09:00'
             if node == 'repair':
                 assert all(set(s) == {'id', 'title', 'kind'} for s in context['sources'])
                 assert context['errors']

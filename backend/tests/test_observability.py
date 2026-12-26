@@ -314,7 +314,11 @@ def assert_trace_scores(client, *, valid, repaired, warnings=None, contexts=()):
     expected = {
         'plan_valid': dict(name='plan_valid', value=valid, data_type='BOOLEAN'),
         'repair_triggered': dict(name='repair_triggered', value=repaired, data_type='BOOLEAN'),
+        'deterministic_fixed': dict(name='deterministic_fixed', value=0, data_type='BOOLEAN',
+                                    metadata={'fix_count': 0}),
     }
+    if repaired:
+        expected['patch_repair_used'] = dict(name='patch_repair_used', value=0, data_type='BOOLEAN')
     if warnings is not None:
         expected['warnings_count'] = dict(name='warnings_count', value=warnings, data_type='NUMERIC')
     if contexts:
@@ -340,7 +344,8 @@ async def test_demo_trace_with_task_owner(offline, settings, client):
         assert saved.status == 'completed'
         assert_trace_scores(client, valid=1, repaired=0, warnings=len(saved.result.warnings))
         assert client.events[0] == ('propagate', dict(trace_name=TRACE, user_id=user_id, session_id=task.id,
-            tags=['mode:demo', 'memory:v0'], metadata=dict(destination='杭州', group_size=2, budget_total=3000, resumed=False)))
+            tags=['mode:demo', 'memory:v0', 'verifier:v2'],
+            metadata=dict(destination='杭州', group_size=2, budget_total=3000, resumed=False)))
         root, *nodes = client.spans
         assert root['name'] == TRACE and root['input'] == task.request.model_dump(mode='json')
         assert root['updates'] == [dict(output=dict(status='completed', total_cost=saved.result.total_cost,
@@ -357,7 +362,9 @@ async def test_demo_trace_with_task_owner(offline, settings, client):
 async def test_live_scores_after_repair(live, offline, client):
     note = {'content': json.dumps({'summary': '完成'})}
     plan = live.demo_plan()
-    draft = plan.model_copy(update={'total_cost': plan.total_cost + 100})
+    draft = plan.model_copy(deep=True)
+    for day in draft.days:
+        day.activities[1].start = '10:00'
     offline.extend([note, note, {'content': draft.model_dump_json()}, {'content': plan.model_dump_json()}])
     await live.run()
     saved = live.store.get(live.task_id)

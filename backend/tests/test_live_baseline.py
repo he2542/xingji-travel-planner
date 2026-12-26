@@ -97,10 +97,9 @@ def offline_http(monkeypatch):
         if is_plan:
             sids = [s['id'] for s in context.get('sources', []) if s.get('kind') == 'search'][:1]
             result = plan_for(request_data, sids)
-            if scenario in ('invalid', 'repair', 'repair_error') and not is_repair:
-                result['total_cost'] += 1
-            if scenario == 'invalid' and is_repair:
-                result['total_cost'] += 2
+            if scenario == 'invalid' or (scenario in ('repair', 'repair_error') and not is_repair):
+                for day in result['days']:
+                    day['activities'][0]['end'] = '14:00'
             if scenario == 'repair_error' and is_repair:
                 return httpx.Response(401, json={'error': SECRET})
         else:
@@ -205,7 +204,7 @@ async def test_live_statistics(tmp_path, settings, offline_http, scenario, statu
     assert bool(case['validate_errors']) is not valid
     assert bool(case['error']) == (status == 'failed')
     if scenario in ('invalid', 'repair_error'):
-        assert any(e.startswith('总费用加总不一致：') for e in case['validate_errors'])
+        assert any('活动时间重叠或结束早于开始' in e for e in case['validate_errors'])
     if scenario == 'repair_error':
         assert case['node_statuses']['repair'] == 'failed'
     if scenario == 'partial':

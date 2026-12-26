@@ -180,7 +180,7 @@ async def test_one_repair_and_dependency_order(settings,monkeypatch):
     original=Workflow.itinerary
     async def bad(self,state):
         update=await original(self,state)
-        update['result']['total_cost']+=100
+        update['result']['days'][0]['activities'][1]['start']='10:00'
         return update
     async def repair(self,state):
         good=self.demo_plan().model_dump(mode='json')
