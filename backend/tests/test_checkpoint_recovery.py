@@ -66,10 +66,12 @@ def network(monkeypatch):
         else:
             result = {'summary': 'Offline note'}
             if node in ('itinerary', 'repair'):
+                sids = [s['id'] for s in context.get('sources', []) if s.get('kind') == 'search'][:1]
                 result = {'summary': 'Offline plan', 'total_cost': 200, 'days': [
                     {'date': day, 'title': 'Culture', 'estimated_cost': 100, 'activities': [
-                        {'title': 'Museum', 'start': '09:00', 'end': '11:00', 'cost': 100}]}
-                    for day in ('2026-12-10', '2026-12-11')]}
+                        {'title': f'Museum {i + 1}', 'start': '09:00', 'end': '11:00', 'cost': 100,
+                         'source_ids': sids}]}
+                    for i, day in enumerate(('2026-12-10', '2026-12-11'))]}
             message = {'role': 'assistant', 'content': json.dumps(result)}
         return httpx.Response(200, json={'choices': [{'message': message}],
                                         'usage': {'prompt_tokens': 10, 'completion_tokens': 5}})

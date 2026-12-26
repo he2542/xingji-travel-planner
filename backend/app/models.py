@@ -1,5 +1,4 @@
 from datetime import date, datetime, timezone
-from decimal import Decimal
 from typing import Literal
 from pydantic import BaseModel, Field, HttpUrl, StrictBool, field_validator, model_validator, ConfigDict
 from .auth import normalize_email, validate_password
@@ -269,30 +268,8 @@ class WorkflowView(BaseModel):
 TERMINAL = {'completed', 'partial', 'failed'}
 
 
-def validate_plan(plan: PlanResult, request: TravelRequest, sources: list[Source]) -> list[str]:
-    from datetime import timedelta
-    errors = []
-    expected = [request.start_date + timedelta(days=i) for i in range((request.end_date-request.start_date).days+1)]
-    if [d.date for d in plan.days] != expected:
-        errors.append('行程须完整、按顺序覆盖每个旅行日期')
-    known = {s.id for s in sources}
-    for day in plan.days:
-        last = '00:00'
-        for a in day.activities:
-            if a.start >= a.end or a.start < last:
-                errors.append(f'{day.date} 活动时间重叠或结束早于开始')
-            last = a.end
-            if not set(a.source_ids) <= known:
-                errors.append('活动引用了不存在的来源')
-        actual = sum((Decimal(str(a.cost)) for a in day.activities), Decimal(0))
-        diff = actual - Decimal(str(day.estimated_cost))
-        if abs(diff) > Decimal('0.02'):
-            errors.append(f'{day.date} 费用加总不一致：活动之和 ¥{actual:g} ≠ 填报 estimated_cost ¥{day.estimated_cost:g}（差额 {diff:+g}）')
-    actual_total = sum(Decimal(str(d.estimated_cost)) for d in plan.days)
-    reported_total = Decimal(str(plan.total_cost))
-    if actual_total != reported_total and abs(diff := actual_total - reported_total) > Decimal('0.02'):
-        errors.append(f'总费用加总不一致：每日之和 ¥{actual_total:g} ≠ 填报 total_cost ¥{plan.total_cost:g}（差额 {diff:+g}）')
-    over = Decimal(str(plan.total_cost)) - Decimal(str(request.budget_total))
-    if over > 0:
-        errors.append(f'总费用 ¥{plan.total_cost:g} 超过用户预算 ¥{request.budget_total:g}（超出 ¥{over:g}）')
-    return list(dict.fromkeys(errors))
+def validate_plan(plan: PlanResult, request: TravelRequest, sources: list[Source],
+                  memory: TaskMemory | None = None) -> list[str]:
+    from .verifier import format_violations, verify_plan
+
+    return format_violations(verify_plan(plan, request, sources, memory))

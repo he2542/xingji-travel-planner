@@ -209,11 +209,13 @@ async def test_uncompressed_itinerary_keeps_full_payload(settings):
     assert compressed['data']['selected_chars'] < raw['data']['selected_chars']
 
 
-def plan_for(request):
+def plan_for(request, source_ids=None):
     start, end = (date.fromisoformat(request[k]) for k in ('start_date', 'end_date'))
+    sids = list(source_ids or [])
     return {'summary': SECRET, 'total_cost': (end - start).days + 1, 'days': [
         {'date': str(start + timedelta(days=i)), 'title': '参观', 'estimated_cost': 1,
-         'activities': [{'title': '室内文化场馆', 'start': '09:00', 'end': '10:00', 'cost': 1}]}
+         'activities': [{'title': f'室内文化场馆{i + 1}', 'start': '09:00', 'end': '10:00', 'cost': 1,
+                         'source_ids': sids}]}
         for i in range((end - start).days + 1)
     ]}
 
@@ -266,7 +268,9 @@ async def test_live_workflow_warning_status(settings, monkeypatch, case):
         if node in ('advisor', 'budget'):
             result = {'summary': '旅行建议', 'suggestions': tips, 'warnings': []}
         else:
-            result = plan_for(req.model_dump(mode='json'))
+            context = json.loads(body['messages'][1]['content'])
+            sids = [s['id'] for s in context.get('sources', []) if s.get('kind') == 'search'][:1]
+            result = plan_for(req.model_dump(mode='json'), sids)
             result.update(local_tips=tips, warnings=[warning] if case == 'warning' else [])
             if case == 'invalid_plan':
                 result['total_cost'] += 10
@@ -367,7 +371,8 @@ async def test_mocked_live_context_recovery_and_correction(tmp_path, settings, m
         request = context.get('constraints') or context['request']
         if 'sources' in context:
             itinerary_inputs.append(context)
-            result = {'content': json.dumps(plan_for(request))}
+            sids = [s['id'] for s in context.get('sources', []) if s.get('kind') == 'search'][:1]
+            result = {'content': json.dumps(plan_for(request, sids))}
         elif any(t['function']['name'] == 'search_travel_info' for t in body.get('tools', [])) and len(body['messages']) == 2:
             result = {'content': None, 'tool_calls': [
                 {'id': 'search', 'type': 'function', 'function': {'name': 'search_travel_info',

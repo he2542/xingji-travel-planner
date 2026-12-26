@@ -39,9 +39,9 @@ def inputs():
                       snippet='长' * 900) for i in range(8)]
     plan = {'summary': '行程', 'total_cost': 200, 'days': [
         {'date': day, 'title': '室内文化', 'estimated_cost': 100, 'activities': [
-            {'title': '博物馆', 'start': '09:00', 'end': '11:00', 'cost': 100,
+            {'title': f'博物馆{i + 1}号馆', 'start': '09:00', 'end': '11:00', 'cost': 100,
              'source_ids': ['s7']}]}
-        for day in ('2026-12-10', '2026-12-11')]}
+        for i, day in enumerate(('2026-12-10', '2026-12-11'))]}
     return request, memory, outputs, sources, plan
 
 
