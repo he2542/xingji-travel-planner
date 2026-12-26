@@ -34,11 +34,13 @@ def settings(tmp_path):
                     database_path=str(tmp_path / 'business.sqlite3'))
 
 
-def plan_for(request):
+def plan_for(request, source_ids=None):
     start, end = date.fromisoformat(request['start_date']), date.fromisoformat(request['end_date'])
+    sids = list(source_ids or [])
     days = [
         {'date': str(start + timedelta(days=i)), 'title': '文化体验', 'estimated_cost': 100,
-         'activities': [{'title': '室内文化场所', 'start': '14:00', 'end': '16:00', 'cost': 100}]}
+         'activities': [{'title': f'室内文化场所{i + 1}', 'start': '14:00', 'end': '16:00', 'cost': 100,
+                         'source_ids': sids}]}
         for i in range((end - start).days + 1)
     ]
     return {'summary': '固定离线响应', 'days': days, 'total_cost': 100 * len(days)}
@@ -93,7 +95,8 @@ def offline_http(monkeypatch):
         is_repair = 'plan' in context
         is_plan = 'sources' in context
         if is_plan:
-            result = plan_for(request_data)
+            sids = [s['id'] for s in context.get('sources', []) if s.get('kind') == 'search'][:1]
+            result = plan_for(request_data, sids)
             if scenario in ('invalid', 'repair', 'repair_error') and not is_repair:
                 result['total_cost'] += 1
             if scenario == 'invalid' and is_repair:

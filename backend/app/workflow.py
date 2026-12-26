@@ -6,7 +6,8 @@ from copy import deepcopy
 from datetime import timedelta
 from typing import TypedDict, Annotated
 from langgraph.graph import StateGraph, START, END
-from .models import TravelRequest, Note, PlanResult, DayPlan, Activity, validate_plan, now
+from .models import TravelRequest, Note, PlanResult, DayPlan, Activity, now
+from .verifier import format_violations, verify_plan
 from .observability import Observability
 from .providers import Providers, ProviderError
 from .tools import ToolRegistry
@@ -39,6 +40,7 @@ class State(TypedDict, total=False):
     outputs: Annotated[dict, merge]
     result: dict
     errors: list[str]
+    violations: list[dict]
     repaired: bool
     checks: int
 
@@ -227,9 +229,15 @@ class Workflow:
         return {'result': result.model_dump(mode='json'), 'outputs': {'itinerary': result.model_dump(mode='json')}}
 
     async def validate(self, state):
-        errors = validate_plan(PlanResult.model_validate(state['result']), self.request, self.providers.sources)
-        return {'errors': errors, 'checks': state.get('checks', 0)+1,
-                'outputs': {'validate': {'summary': '校验通过' if not errors else '发现需要修订的问题', 'errors': errors}}}
+        violations = verify_plan(PlanResult.model_validate(state['result']), self.request,
+                                 self.providers.sources, memory=self.memory)
+        errors = format_violations(violations)
+        details = [v.model_dump(mode='json') for v in violations]
+        output = {'summary': '校验通过' if not errors else '发现需要修订的问题',
+                  'errors': errors, 'violations': details,
+                  'violation_codes': sorted({v.code for v in violations})}
+        return {'errors': errors, 'violations': details, 'checks': state.get('checks', 0) + 1,
+                'outputs': {'validate': output}}
 
     async def repair(self, state):
         sources = [source.model_dump(mode='json') for source in self.providers.sources]
