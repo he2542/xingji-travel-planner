@@ -7,12 +7,13 @@ from datetime import timedelta
 from typing import TypedDict, Annotated
 from langgraph.graph import StateGraph, START, END
 from .models import TravelRequest, Note, PlanResult, DayPlan, Activity, now
-from .verifier import format_violations, verify_plan
+from .verifier import (PlanPatch, apply_plan_patch, deterministic_fix, format_violations,
+                       select_patch_dates, verify_plan)
 from .observability import Observability
 from .providers import Providers, ProviderError
 from .tools import ToolRegistry
 from .context import (build_advisor_context, build_budget_context,
-                      build_itinerary_context, build_repair_context)
+                      build_itinerary_context, build_patch_repair_context, build_repair_context)
 
 
 NODES = [
@@ -47,12 +48,18 @@ class State(TypedDict, total=False):
 
 class Workflow:
     def __init__(self, task_id, request: TravelRequest, store, settings, compress_context: bool = True,
-                 observability=None, user_id=None):
+                 observability=None, user_id=None, enable_v2_verifier: bool = True,
+                 trace_tags: list[str] | None = None):
         self.task_id, self.request, self.store, self.settings = task_id, request, store, settings
         self.observability = Observability() if observability is None else observability
         self.user_id = user_id
         self.memory = self.store.get_memory(self.task_id)
         self.compress_context = compress_context
+        self.enable_v2_verifier = enable_v2_verifier
+        self.trace_tags = trace_tags
+        self.deterministic_fixes: list[dict] = []
+        self.patch_repair_used = False
+        self.repair_rolled_back = False
         self.context_raw_chars = 0
         self.context_selected_chars = 0
         self.attempts = {}
@@ -140,11 +147,14 @@ class Workflow:
             context = {'request': self.request.model_dump(mode='json'), **self.memory_context(), **raw}
             chars = len(json.dumps(context, ensure_ascii=False, default=str))
             metrics = {'raw_chars': chars, 'selected_chars': chars, 'saved_ratio': 0}
+        self._record_context(node, metrics)
+        return context
+
+    def _record_context(self, node, metrics):
         self.context_raw_chars += metrics['raw_chars']
         self.context_selected_chars += metrics['selected_chars']
         self.emit('context_selected', {k: metrics[k] for k in
                   ('raw_chars', 'selected_chars', 'saved_ratio')}, node)
-        return context
 
     async def brief(self, state):
         return {'outputs': {'brief': {'summary': f'{self.request.destination}，{(self.request.end_date-self.request.start_date).days+1} 天，{self.request.group_size} 人，预算 ¥{self.request.budget_total:g}（全体总额）',
@@ -228,27 +238,69 @@ class Workflow:
                 PlanResult)
         return {'result': result.model_dump(mode='json'), 'outputs': {'itinerary': result.model_dump(mode='json')}}
 
+    def _verify(self, plan):
+        return verify_plan(plan, self.request, self.providers.sources, memory=self.memory,
+                           v2_rules=self.enable_v2_verifier)
+
     async def validate(self, state):
-        violations = verify_plan(PlanResult.model_validate(state['result']), self.request,
-                                 self.providers.sources, memory=self.memory)
+        plan = PlanResult.model_validate(state['result'])
+        fixes = []
+        if self.enable_v2_verifier:
+            plan, fixes = deterministic_fix(plan)
+        violations = self._verify(plan)
         errors = format_violations(violations)
         details = [v.model_dump(mode='json') for v in violations]
         output = {'summary': '校验通过' if not errors else '发现需要修订的问题',
                   'errors': errors, 'violations': details,
                   'violation_codes': sorted({v.code for v in violations})}
-        return {'errors': errors, 'violations': details, 'checks': state.get('checks', 0) + 1,
-                'outputs': {'validate': output}}
+        update = {'errors': errors, 'violations': details, 'checks': state.get('checks', 0) + 1,
+                  'outputs': {'validate': output}}
+        if fixes:
+            self.deterministic_fixes.extend(fixes)
+            output['auto_fixes'] = fixes
+            update['result'] = plan.model_dump(mode='json')
+        return update
 
     async def repair(self, state):
         sources = [source.model_dump(mode='json') for source in self.providers.sources]
-        result = await self.providers.model(
-            'repair', '修订旅行行程，仅修复给定规则错误，保留符合偏好的安排。根据错误列表中的精确数值差额逐日核对 '
-            'sum(activity.cost) == day.estimated_cost，再核对 sum(day.estimated_cost) == total_cost <= budget_total。'
-            '返回完整结构化行程，所有费用为 CNY 全体总额。' + tip_instructions('local_tips'),
-            self.select_context('repair', build_repair_context,
-                                {'plan': state['result'], 'errors': state['errors'], 'sources': sources},
-                                state['result'], state['errors'], sources), PlanResult)
-        return {'result': result.model_dump(mode='json'), 'repaired': True, 'outputs': {'repair': result.model_dump(mode='json')}}
+        current = PlanResult.model_validate(state['result'])
+        before = self._verify(current) if self.enable_v2_verifier else []
+        targets = select_patch_dates(current, before) if self.enable_v2_verifier else None
+        # 单日行程和所有日期均需修改时，沿用完整行程契约。
+        if targets and len(targets) < len(current.days):
+            context, metrics = build_patch_repair_context(
+                self.request, self.memory, state['result'], before, targets, sources)
+            self._record_context('repair', metrics)
+            self.patch_repair_used = True
+            patch = await self.providers.model(
+                'repair', '根据 violations 仅修订 target_dates 中的日期，每个目标日期返回一份完整日程。'
+                '保留其他日期，避免与 preserved_days 重复安排景点。仅引用给定来源 ID。'
+                '每日 estimated_cost 为活动费用之和，计入保留日期后全体总费用不得超过预算（CNY）。'
+                '全局字段无需修改时省略。' + tip_instructions('local_tips'), context, PlanPatch)
+            try:
+                result = apply_plan_patch(current, patch, set(targets))
+            except ValueError as exc:
+                raise ProviderError(str(exc)) from exc
+        else:
+            result = await self.providers.model(
+                'repair', '修订旅行行程，仅修复给定规则错误，保留符合偏好的安排。根据错误列表中的精确数值差额逐日核对 '
+                'sum(activity.cost) == day.estimated_cost，再核对 sum(day.estimated_cost) == total_cost <= budget_total。'
+                '返回完整结构化行程，所有费用为 CNY 全体总额。' + tip_instructions('local_tips'),
+                self.select_context('repair', build_repair_context,
+                                    {'plan': state['result'], 'errors': state['errors'], 'sources': sources},
+                                    state['result'], state['errors'], sources), PlanResult)
+            if self.enable_v2_verifier:
+                result, _ = deterministic_fix(result)
+
+        if self.enable_v2_verifier:
+            # 按结构化错误计数，避免同文案的多处违规被合并。
+            previous = sum(v.severity == 'error' for v in before)
+            if sum(v.severity == 'error' for v in self._verify(result)) > previous:
+                result = current
+                self.repair_rolled_back = True
+        data = result.model_dump(mode='json')
+        output = {**data, 'rolled_back': True} if self.repair_rolled_back else data
+        return {'result': data, 'repaired': True, 'outputs': {'repair': output}}
 
     def graph(self):
         graph = StateGraph(State)
@@ -274,7 +326,8 @@ class Workflow:
             checkpoint = self.store.get_checkpoint(self.task_id)
             with self.observability.trace(
                 'xingji.travel_workflow', user_id=self.user_id, session_id=self.task_id,
-                tags=[f'mode:{self.request.mode}', f'memory:v{self.memory.version}'],
+                tags=[f'mode:{self.request.mode}', f'memory:v{self.memory.version}',
+                      f'verifier:{"v2" if self.enable_v2_verifier else "v1"}', *(self.trace_tags or [])],
                 metadata={'destination': self.request.destination, 'group_size': self.request.group_size,
                           'budget_total': self.request.budget_total, 'resumed': bool(checkpoint)},
                 input=self.request.model_dump(mode='json') if self.observability.enabled else None,
@@ -288,6 +341,10 @@ class Workflow:
         score = self.observability.score_current_trace
         score('plan_valid', value=1 if plan_valid else 0, data_type='BOOLEAN')
         score('repair_triggered', value=1 if repaired else 0, data_type='BOOLEAN')
+        score('deterministic_fixed', value=1 if self.deterministic_fixes else 0, data_type='BOOLEAN',
+              metadata={'fix_count': len(self.deterministic_fixes)})
+        if repaired:
+            score('patch_repair_used', value=1 if self.patch_repair_used else 0, data_type='BOOLEAN')
         if warnings_count is not None:
             score('warnings_count', value=warnings_count, data_type='NUMERIC')
         if self.context_raw_chars > 0:
@@ -308,7 +365,10 @@ class Workflow:
                 final = await self.graph().ainvoke(deepcopy(self.checkpoint_state), {'recursion_limit': 20, 'max_concurrency': 2})
                 if final['errors']:
                     raise ProviderError('行程校验未通过：' + '；'.join(final['errors']))
-                warnings = [w for o in final['outputs'].values() for w in o.get('warnings', [])]
+                # 补丁可显式清空行程告警，避免把初稿的旧告警再次合入。
+                warnings = [w for node, o in final['outputs'].items()
+                            if not (self.patch_repair_used and node == 'itinerary')
+                            for w in o.get('warnings', [])]
                 result = PlanResult.model_validate(final['result'])
                 result.warnings = list(dict.fromkeys(result.warnings + warnings))
                 status = 'partial' if self.request.mode == 'live' and warnings else 'completed'

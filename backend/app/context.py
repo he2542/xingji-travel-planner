@@ -117,3 +117,24 @@ def build_repair_context(request, memory, plan, errors, sources):
         'constraints': core_constraints(request, memory), 'errors': deepcopy(errors),
         'plan': deepcopy(plan),
         'sources': [{k: s[k] for k in ('id', 'title', 'kind')} for s in sources]})
+
+
+def build_patch_repair_context(request, memory, plan, violations, target_dates, sources):
+    sources = _sources(sources)
+    details = [v.model_dump(mode='json') if hasattr(v, 'model_dump') else deepcopy(v) for v in violations]
+    # 原始长度沿用全量修订的错误文案，结构化信息只计入实际发送的上下文。
+    errors = list(dict.fromkeys(v['message'] for v in details if v.get('severity', 'error') == 'error'))
+    target_days, preserved_days = [], []
+    for day in plan['days']:
+        if day['date'] in target_dates:
+            target_days.append(deepcopy(day))
+        else:
+            preserved_days.append({
+                'date': day['date'], 'title': day['title'], 'estimated_cost': day['estimated_cost'],
+                'activity_titles': [a['title'] for a in day['activities']],
+            })
+    return _measure({**_legacy(request, memory), 'plan': plan, 'errors': errors,
+                     'sources': sources}, {
+        'constraints': core_constraints(request, memory), 'violations': details,
+        'target_dates': list(target_dates), 'target_days': target_days, 'preserved_days': preserved_days,
+        'sources': [{k: s[k] for k in ('id', 'title', 'kind')} for s in sources]})

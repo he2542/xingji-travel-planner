@@ -3,9 +3,19 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from .models import Activity, PlanResult, Source, TaskMemory, TravelRequest
+from .models import Activity, DayPlan, PlanResult, Source, TaskMemory, TravelRequest
+
+
+_COST_TOLERANCE = Decimal('0.02')
+
+
+class PlanPatch(BaseModel):
+    days: list[DayPlan] = Field(min_length=1)
+    summary: str | None = None
+    local_tips: list[str] | None = None
+    warnings: list[str] | None = None
 
 
 class Violation(BaseModel):
@@ -22,6 +32,71 @@ class Violation(BaseModel):
 
 def format_violations(violations: list[Violation]) -> list[str]:
     return list(dict.fromkeys(v.message for v in violations if v.severity == 'error'))
+
+
+def _day_cost(day: DayPlan) -> Decimal:
+    return sum((Decimal(str(a.cost)) for a in day.activities), Decimal(0))
+
+
+def _total_cost(plan: PlanResult) -> Decimal:
+    return sum((Decimal(str(d.estimated_cost)) for d in plan.days), Decimal(0))
+
+
+def deterministic_fix(plan: PlanResult) -> tuple[PlanResult, list[dict]]:
+    fixed = plan.model_copy(deep=True)
+    fixes = []
+    for i, day in enumerate(fixed.days):
+        for j, activity in enumerate(day.activities):
+            ids = list(dict.fromkeys(s.strip() for s in activity.source_ids if s.strip()))
+            if ids != activity.source_ids:
+                fixes.append({'code': 'DUPLICATE_SOURCE_ID', 'path': f'days[{i}].activities[{j}].source_ids',
+                              'before': activity.source_ids, 'after': ids})
+                activity.source_ids = ids
+        actual = _day_cost(day)
+        if abs(actual - Decimal(str(day.estimated_cost))) > _COST_TOLERANCE:
+            fixes.append({'code': 'DAY_COST_MISMATCH', 'path': f'days[{i}].estimated_cost',
+                          'before': day.estimated_cost, 'after': float(actual)})
+            day.estimated_cost = float(actual)
+
+    # 先修正每日小计，再按修正后的值核算总额。
+    total = _total_cost(fixed)
+    if abs(total - Decimal(str(fixed.total_cost))) > _COST_TOLERANCE:
+        fixes.append({'code': 'TOTAL_COST_MISMATCH', 'path': 'total_cost',
+                      'before': fixed.total_cost, 'after': float(total)})
+        fixed.total_cost = float(total)
+    return fixed, fixes
+
+
+def select_patch_dates(plan: PlanResult, violations: list[Violation]) -> list[str] | None:
+    errors = [v for v in violations if v.severity == 'error']
+    if any(v.code == 'DATE_COVERAGE' for v in errors):
+        return None
+    indices = {v.day_index for v in errors if v.day_index is not None}
+    if errors and not indices and all(v.code in {'BUDGET_EXCEEDED', 'EMPTY_SOURCES'} for v in errors):
+        indices = set(sorted(range(len(plan.days)), key=lambda i: -plan.days[i].estimated_cost)[:2])
+    return [str(day.date) for i, day in enumerate(plan.days) if i in indices]
+
+
+def apply_plan_patch(plan: PlanResult, patch: PlanPatch, allowed_dates: set[str]) -> PlanResult:
+    replacements = {}
+    original_dates = {str(day.date) for day in plan.days}
+    for day in patch.days:
+        date = str(day.date)
+        if date not in allowed_dates or date not in original_dates:
+            raise ValueError(f'补丁日期超出允许范围：{date}')
+        if date in replacements:
+            raise ValueError(f'补丁日期重复：{date}')
+        replacements[date] = day
+
+    # 合并时沿用原行程顺序，深拷贝由 deterministic_fix 统一执行。
+    merged = plan.model_copy()
+    merged.days = [replacements.get(str(day.date), day) for day in plan.days]
+    for field in ('summary', 'local_tips', 'warnings'):
+        value = getattr(patch, field)
+        if value is not None:
+            setattr(merged, field, value)
+    fixed, _ = deterministic_fix(merged)
+    return fixed
 
 
 def _issue(code: str, path: str, message: str, **details) -> Violation:
@@ -56,9 +131,9 @@ def _days(plan: PlanResult, known: dict[str, Source]):
                 yield _issue('UNKNOWN_SOURCE', message='活动引用了不存在的来源',
                              actual=sorted(unknown), **_position(i, j))
 
-        actual = sum(Decimal(str(a.cost)) for a in day.activities)
+        actual = _day_cost(day)
         diff = actual - Decimal(str(day.estimated_cost))
-        if abs(diff) > Decimal('0.02'):
+        if abs(diff) > _COST_TOLERANCE:
             yield _issue('DAY_COST_MISMATCH', f'days[{i}].estimated_cost',
                          f'{day.date} 费用加总不一致：活动之和 ¥{actual:g} ≠ 填报 estimated_cost '
                          f'¥{day.estimated_cost:g}（差额 {diff:+g}）',
@@ -66,10 +141,10 @@ def _days(plan: PlanResult, known: dict[str, Source]):
 
 
 def _totals(plan: PlanResult, request: TravelRequest):
-    actual_total = sum(Decimal(str(d.estimated_cost)) for d in plan.days)
+    actual_total = _total_cost(plan)
     reported = Decimal(str(plan.total_cost))
     diff = actual_total - reported
-    if abs(diff) > Decimal('0.02'):
+    if abs(diff) > _COST_TOLERANCE:
         yield _issue('TOTAL_COST_MISMATCH', 'total_cost',
                      f'总费用加总不一致：每日之和 ¥{actual_total:g} ≠ 填报 total_cost '
                      f'¥{plan.total_cost:g}（差额 {diff:+g}）',
@@ -183,9 +258,11 @@ def _prices(plan: PlanResult, known: dict[str, Source]):
 
 
 def verify_plan(plan: PlanResult, request: TravelRequest, sources: list[Source],
-                memory: TaskMemory | None = None) -> list[Violation]:
+                memory: TaskMemory | None = None, v2_rules: bool = True) -> list[Violation]:
     known = {s.id: s for s in sources}
     violations = [*_dates(plan, request), *_days(plan, known), *_totals(plan, request)]
+    if not v2_rules:
+        return violations
     if request.mode == 'live':
         violations.extend(_coverage(plan, sources))
     if memory:
