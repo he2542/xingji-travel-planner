@@ -52,6 +52,17 @@ class Settings(BaseSettings):
     email_code_daily_limit: int = 20
     email_code_dev_echo: bool = False
 
+    langfuse_enabled: bool = False
+    langfuse_public_key: str = Field(default='', repr=False)
+    langfuse_secret_key: str = Field(default='', repr=False)
+    langfuse_base_url: str = 'https://cloud.langfuse.com'
+    langfuse_environment: str = 'development'
+    langfuse_timeout: int = 5
+
+    @property
+    def langfuse_ready(self) -> bool:
+        return bool(self.langfuse_enabled and self.langfuse_public_key.strip() and self.langfuse_secret_key.strip())
+
     @property
     def smtp_ready(self) -> bool:
         return bool(self.smtp_host.strip() and self.smtp_username.strip() and self.smtp_password.strip())

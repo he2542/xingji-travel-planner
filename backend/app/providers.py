@@ -29,13 +29,15 @@ class Providers:
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(settings.model_timeout, connect=10), follow_redirects=False)
 
     def clean(self, value):
-        key_secrets = (self.settings.openai_api_key, self.settings.bocha_api_key.strip(), self.settings.smtp_password)
+        key_secrets = (self.settings.openai_api_key, self.settings.bocha_api_key.strip(), self.settings.smtp_password,
+                       self.settings.langfuse_secret_key.strip(), self.settings.langfuse_public_key.strip())
         keys = (*key_secrets, self.settings.initial_user_password, self.settings.admin_password,
                 self.settings.live_invite_code.strip())
         secrets = sorted(filter(None, keys), key=len, reverse=True)
         sensitive = {'password', 'password_hash', 'invite_code', 'live_invite_code', 'token', 'token_hash',
                      'authorization', 'cookie', 'admin_password', 'initial_user_password', 'api_key',
-                     'openai_api_key', 'bocha_api_key', 'smtp_password', 'verification_code', 'dev_code'}
+                     'openai_api_key', 'bocha_api_key', 'smtp_password', 'verification_code', 'dev_code',
+                     'langfuse_secret_key', 'langfuse_public_key'}
 
         def clean_key(key):
             for secret in key_secrets:

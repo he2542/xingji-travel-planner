@@ -4,6 +4,7 @@ httpx>=0.28,<1
 pydantic>=2.10,<3
 pydantic-settings>=2.8,<3
 langgraph>=1.1,<2
+langfuse>=4,<5
 beautifulsoup4>=4.13,<5
 pytest>=8,<10
 pytest-asyncio>=1,<2
