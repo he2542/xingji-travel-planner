@@ -302,6 +302,30 @@ async def live(offline, settings, client):
     await workflow.providers.close()
 
 
+def assert_trace_scores(client, *, valid, repaired, warnings=None, contexts=()):
+    enter = client.events.index(('enter', {'name': TRACE}))
+    exit_index = client.events.index(('exit', {'name': TRACE}))
+    scores = {}
+    for index, (action, fields) in enumerate(client.events):
+        if action == 'score':
+            assert enter < index < exit_index
+            assert fields['name'] not in scores
+            scores[fields['name']] = fields
+    expected = {
+        'plan_valid': dict(name='plan_valid', value=valid, data_type='BOOLEAN'),
+        'repair_triggered': dict(name='repair_triggered', value=repaired, data_type='BOOLEAN'),
+    }
+    if warnings is not None:
+        expected['warnings_count'] = dict(name='warnings_count', value=warnings, data_type='NUMERIC')
+    if contexts:
+        raw = sum(c['raw_chars'] for c in contexts)
+        selected = sum(c['selected_chars'] for c in contexts)
+        expected['context_saved_ratio'] = dict(
+            name='context_saved_ratio', value=round((raw - selected) / raw, 4), data_type='NUMERIC',
+            metadata={'raw_chars': raw, 'selected_chars': selected})
+    assert scores == expected
+
+
 async def test_demo_trace_with_task_owner(offline, settings, client):
     store = Store(settings.database_path)
     user_id = store.create_user('user@example.com', 'hash', '用户')['id']
@@ -314,6 +338,7 @@ async def test_demo_trace_with_task_owner(offline, settings, client):
                 await asyncio.sleep(.01)
         saved = store.get(task.id)
         assert saved.status == 'completed'
+        assert_trace_scores(client, valid=1, repaired=0, warnings=len(saved.result.warnings))
         assert client.events[0] == ('propagate', dict(trace_name=TRACE, user_id=user_id, session_id=task.id,
             tags=['mode:demo', 'memory:v0'], metadata=dict(destination='杭州', group_size=2, budget_total=3000, resumed=False)))
         root, *nodes = client.spans
@@ -327,6 +352,20 @@ async def test_demo_trace_with_task_owner(offline, settings, client):
         assert client.events[-3:] == [('exit', {'name': TRACE}), ('detach', {}), ('flush', {})]
     finally:
         await service.stop()
+
+
+async def test_live_scores_after_repair(live, offline, client):
+    note = {'content': json.dumps({'summary': '完成'})}
+    plan = live.demo_plan()
+    draft = plan.model_copy(update={'total_cost': plan.total_cost + 100})
+    offline.extend([note, note, {'content': draft.model_dump_json()}, {'content': plan.model_dump_json()}])
+    await live.run()
+    saved = live.store.get(live.task_id)
+    assert saved.status == 'partial' and saved.result.total_cost == plan.total_cost
+    assert live.attempts['repair'] == 1
+    contexts = [e['data'] for e in live.store.events(live.task_id) if e['type'] == 'context_selected']
+    assert len(contexts) == 4
+    assert_trace_scores(client, valid=1, repaired=1, warnings=len(saved.result.warnings), contexts=contexts)
 
 
 async def test_live_generation_and_tool_parent(live, offline, client):
@@ -376,11 +415,23 @@ async def test_weather_error_and_tool_rejections(live, client, monkeypatch):
         assert client.spans[-1]['updates'] == [dict(output=result, level=level, status_message=result['message'])]
 
 
+async def test_interruption_with_checkpoint_skips_scores(live, client, monkeypatch):
+    graph = Mock(ainvoke=AsyncMock(side_effect=asyncio.CancelledError))
+    monkeypatch.setattr(live, 'graph', lambda: graph)
+    monkeypatch.setattr(live.store, 'get_checkpoint', Mock(side_effect=[None, {'completed_nodes': ['brief']}]))
+    with pytest.raises(asyncio.CancelledError):
+        await live.run()
+    assert client.spans[0]['updates'][-1]['level'] == 'ERROR'
+    assert not any(action == 'score' for action, _ in client.events)
+
+
 async def test_failed_trace_and_checkpoint_reuse(live, offline, client):
     offline.append(401)
     await live.run()
     failed = live.store.get(live.task_id)
     assert failed.status == 'failed' and '认证失败' in failed.error
+    contexts = [e['data'] for e in live.store.events(live.task_id) if e['type'] == 'context_selected']
+    assert_trace_scores(client, valid=0, repaired=0, contexts=contexts)
     generation, = [s for s in client.spans if s['name'] == 'llm:advisor']
     assert generation['updates'] == [dict(level='ERROR', status_message=failed.error)]
     assert client.spans[0]['updates'] == [dict(level='ERROR', status_message=failed.error,

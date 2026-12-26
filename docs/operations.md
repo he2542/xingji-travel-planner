@@ -152,6 +152,29 @@ docker compose up -d --force-recreate backend
 
 4. 启动后可通过 `/travel/api/health` 与 `/travel/api/v1/readiness` 检查服务健康和模型配置就绪状态（`readiness` 仅检查配置项非空，不触发真实模型调用）。
 
+## Langfuse 可观测配置（可选）
+
+在后端设置以下环境变量，重启服务后运行一次演示任务，在 Langfuse 中查找 `xingji.travel_workflow`。
+
+| 环境变量 | 配置说明 |
+| --- | --- |
+| `LANGFUSE_ENABLED` | 默认 `false`，设为 `true` 启用 |
+| `LANGFUSE_PUBLIC_KEY` | Langfuse 项目公钥 |
+| `LANGFUSE_SECRET_KEY` | 同一项目的密钥，仅在后端配置 |
+| `LANGFUSE_BASE_URL` | 默认使用 Langfuse Cloud（`https://cloud.langfuse.com`），自托管时填实例根地址 |
+| `LANGFUSE_ENVIRONMENT` | 环境标签，默认 `development` |
+| `LANGFUSE_TIMEOUT` | SDK 请求超时秒数，默认 `5` |
+
+未启用或缺少任一密钥时自动进入 No-op 模式，不加载 SDK，网络上报开销为零。
+上报前按敏感字段和已配置的密钥值双层脱敏。SDK 初始化或上报失败时记录告警，行程生成照常进行。
+
+工作流结束时自动向当前 Trace 写入以下评分。保留检查点的中断只标记错误，跳过评分。
+
+- `plan_valid`（BOOLEAN）表示行程是否通过校验并交付，带警告的交付也计为成功。
+- `repair_triggered`（BOOLEAN）表示是否触发修订。
+- `warnings_count`（NUMERIC）记录交付结果中去重后的警告数，失败时省略。
+- `context_saved_ratio`（NUMERIC）为各节点累计节省字符数除以累计原始字符数，保留四位小数。原始字符总数为零时省略。
+
 ## 数据备份
 
 SQLite 使用 WAL 模式（`user_version=4`，含 `tasks`、`events`、`checkpoints`、`task_memories`、`users`、`sessions` 表）。请使用 SQLite backup API 生成一致性快照，不要直接复制正在写入的 WAL 文件：

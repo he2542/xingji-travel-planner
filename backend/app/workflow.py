@@ -51,6 +51,8 @@ class Workflow:
         self.user_id = user_id
         self.memory = self.store.get_memory(self.task_id)
         self.compress_context = compress_context
+        self.context_raw_chars = 0
+        self.context_selected_chars = 0
         self.attempts = {}
         self.started = time.monotonic()
         self.completed_nodes = set()
@@ -136,6 +138,8 @@ class Workflow:
             context = {'request': self.request.model_dump(mode='json'), **self.memory_context(), **raw}
             chars = len(json.dumps(context, ensure_ascii=False, default=str))
             metrics = {'raw_chars': chars, 'selected_chars': chars, 'saved_ratio': 0}
+        self.context_raw_chars += metrics['raw_chars']
+        self.context_selected_chars += metrics['selected_chars']
         self.emit('context_selected', {k: metrics[k] for k in
                   ('raw_chars', 'selected_chars', 'saved_ratio')}, node)
         return context
@@ -272,6 +276,17 @@ class Workflow:
             self.observability.flush()
             await self.providers.close()
 
+    def _record_scores(self, *, plan_valid: bool, repaired: bool, warnings_count: int | None = None):
+        score = self.observability.score_current_trace
+        score('plan_valid', value=1 if plan_valid else 0, data_type='BOOLEAN')
+        score('repair_triggered', value=1 if repaired else 0, data_type='BOOLEAN')
+        if warnings_count is not None:
+            score('warnings_count', value=warnings_count, data_type='NUMERIC')
+        if self.context_raw_chars > 0:
+            raw, selected = self.context_raw_chars, self.context_selected_chars
+            score('context_saved_ratio', value=round((raw - selected) / raw, 4), data_type='NUMERIC',
+                  metadata={'raw_chars': raw, 'selected_chars': selected})
+
     async def _run(self, checkpoint, trace_handle):
         try:
             if checkpoint:
@@ -296,6 +311,8 @@ class Workflow:
                           stats=final_stats)
                 trace_handle.update(output={'status': status, 'total_cost': result.total_cost, 'days': len(result.days),
                                             'warnings_count': len(result.warnings)}, metadata={'stats': final_stats})
+                self._record_scores(plan_valid=True, repaired=bool(final.get('repaired')),
+                                    warnings_count=len(result.warnings))
         except asyncio.CancelledError:
             # 保留可恢复任务的检查点，仅标记本次执行中断。
             self.fail('服务停止导致任务中断，可手动重试', trace_handle, interrupted=True)
@@ -310,6 +327,8 @@ class Workflow:
             trace_handle.update(level='ERROR', status_message=message, output={'status': 'failed', 'error': message})
         if interrupted and self.store.get_checkpoint(self.task_id):
             return
+        if trace_handle is not None:
+            self._record_scores(plan_valid=False, repaired='repair' in self.attempts, warnings_count=None)
         self.emit('task_failed', {'status': 'failed', 'error': message}, status='failed', error=message,
                   sources=self.providers.clean([s.model_dump(mode='json') for s in self.providers.sources]),
                   stats={**self.providers.stats(), 'duration': round(time.monotonic()-self.started, 3)})
