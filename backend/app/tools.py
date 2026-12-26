@@ -81,6 +81,19 @@ class ToolRegistry:
         p.tool_calls += 1
         call_index = self.node_calls.get(node, 0)
         self.node_calls[node] = call_index + 1
+        with p.observability.observation(f'tool:{name}', as_type='tool', input=arguments,
+                                         metadata={'node': node, 'call_index': call_index}) as obs:
+            result = await self._execute(name, arguments, node, allowed_tools, call_index, max_tool_calls)
+            if result['ok']:
+                obs.update(output=result)
+            else:
+                code = result['error_code']
+                level = 'WARNING' if code in ('quota_exceeded', 'unknown_tool', 'invalid_arguments') else 'ERROR'
+                obs.update(output=result, level=level, status_message=result['message'])
+            return result
+
+    async def _execute(self, name, arguments, node, allowed_tools, call_index, max_tool_calls):
+        p = self.providers
         if call_index >= max_tool_calls:
             return self.reject(name, node, 'quota_exceeded', 'Node tool call limit reached')
         if name not in TOOLS or (allowed_tools is not None and name not in allowed_tools):
@@ -98,7 +111,7 @@ class ToolRegistry:
                 if name == 'search_travel_info':
                     data = (await p.search(node, args.query))[:args.max_results]
                 elif name == 'get_weather_forecast':
-                    data = await p.weather(args.destination, args.start_date, args.end_date)
+                    data = await p.weather(args.destination, args.start_date, args.end_date, node=node)
                 else:
                     data = check_budget_allocation(args)
         except (TimeoutError, httpx.TimeoutException):

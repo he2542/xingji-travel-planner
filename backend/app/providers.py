@@ -9,6 +9,7 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel, ValidationError
 from .models import Source, now
 from .config import Settings
+from .observability import Observability
 
 
 class ProviderError(Exception):
@@ -16,8 +17,9 @@ class ProviderError(Exception):
 
 
 class Providers:
-    def __init__(self, settings: Settings, demo: bool, emit):
+    def __init__(self, settings: Settings, demo: bool, emit, observability=None):
         self.settings, self.demo, self.emit = settings, demo, emit
+        self.observability = Observability() if observability is None else observability
         self.calls, self.searches = 0, 0
         self.tool_calls = 0
         self.input_tokens, self.output_tokens = 0, 0
@@ -152,35 +154,47 @@ class Providers:
                 raise ProviderError('本任务模型调用额度已用完')
             self.calls += 1
             self.emit('model_started', {'model': self.settings.openai_model, 'call': self.calls}, node)
-            try:
-                r = await self.client.post(self.settings.openai_base_url.rstrip('/') + '/chat/completions',
-                                           headers={'Authorization': 'Bearer ' + self.settings.openai_api_key}, json=body)
-                if r.status_code in (401, 403):
-                    raise ProviderError('模型接口认证失败，请检查模型配置')
-                if r.status_code == 429 or r.status_code >= 500:
-                    raise httpx.TransportError('temporary upstream error')
-                if r.status_code >= 400:
-                    raise ProviderError(f'模型接口拒绝请求（HTTP {r.status_code}），请检查模型与接口地址')
-                obj = r.json()
-                usage = obj.get('usage') or {}
-                if usage.get('prompt_tokens') is None or usage.get('completion_tokens') is None:
+            with self.observability.observation(
+                f'llm:{node}', as_type='generation', model=body.get('model', self.settings.openai_model),
+                model_parameters={'temperature': body.get('temperature'), 'max_tokens': body.get('max_tokens')},
+                input=self.clean(body.get('messages', [])) if self.observability.enabled else None,
+                metadata={'node': node, 'call': self.calls, 'attempt': attempt},
+            ) as gen:
+                try:
+                    r = await self.client.post(self.settings.openai_base_url.rstrip('/') + '/chat/completions',
+                                               headers={'Authorization': 'Bearer ' + self.settings.openai_api_key}, json=body)
+                    if r.status_code in (401, 403):
+                        raise ProviderError('模型接口认证失败，请检查模型配置')
+                    if r.status_code == 429 or r.status_code >= 500:
+                        raise httpx.TransportError('temporary upstream error')
+                    if r.status_code >= 400:
+                        raise ProviderError(f'模型接口拒绝请求（HTTP {r.status_code}），请检查模型与接口地址')
+                    obj = r.json()
+                    usage = obj.get('usage') or {}
+                    if usage.get('prompt_tokens') is None or usage.get('completion_tokens') is None:
+                        self.usage_known = False
+                    self.input_tokens += usage.get('prompt_tokens', 0) or 0
+                    self.output_tokens += usage.get('completion_tokens', 0) or 0
+                    message = obj['choices'][0]['message']
+                    self.emit('model_completed', {'call': self.calls, 'usage': {
+                        'input_tokens': usage.get('prompt_tokens'), 'output_tokens': usage.get('completion_tokens')}}, node)
+                    if self.observability.enabled:
+                        details = {key: int(usage[field]) for key, field in
+                                   (('input', 'prompt_tokens'), ('output', 'completion_tokens'))
+                                   if usage.get(field) is not None}
+                        gen.update(output=self.clean(message), usage_details=details or None)
+                    return message
+                except (httpx.TimeoutException, httpx.TransportError):
                     self.usage_known = False
-                self.input_tokens += usage.get('prompt_tokens', 0) or 0
-                self.output_tokens += usage.get('completion_tokens', 0) or 0
-                message = obj['choices'][0]['message']
-                self.emit('model_completed', {'call': self.calls, 'usage': {
-                    'input_tokens': usage.get('prompt_tokens'), 'output_tokens': usage.get('completion_tokens')}}, node)
-                return message
-            except (httpx.TimeoutException, httpx.TransportError):
-                self.usage_known = False
-                self.emit('model_error', {'message': '模型连接超时或临时不可用', 'attempt': attempt}, node)
-                if attempt == 2:
-                    raise ProviderError('模型连接超时或临时不可用') from None
-                await asyncio.sleep(.5)
-            except ProviderError:
-                raise
-            except (ValueError, KeyError, TypeError, IndexError):
-                raise ProviderError('模型返回内容不符合约定的结构，请重试或更换模型') from None
+                    error = '模型连接超时或临时不可用'
+                    self.emit('model_error', {'message': error, 'attempt': attempt}, node)
+                    if attempt == 2:
+                        raise ProviderError(error) from None
+                    # 抛出的异常由观测上下文标记，只有进入重试的错误需要显式记录。
+                    gen.update(level='ERROR', status_message=error)
+                except (ValueError, KeyError, TypeError, IndexError):
+                    raise ProviderError('模型返回内容不符合约定的结构，请重试或更换模型') from None
+            await asyncio.sleep(.5)
 
     async def search(self, node: str, query: str):
         if query in self.cache:
@@ -284,22 +298,21 @@ class Providers:
                 sources.append(source)
         return sources
 
-    async def weather(self, destination: str, start, end):
+    async def weather(self, destination: str, start, end, node: str = 'weather'):
         key = (destination, start, end)
         lock = self.weather_locks.setdefault(key, asyncio.Lock())
         async with lock:
             if key in self.weather_cache:
-                self.emit('tool_cached', {'tool': 'weather', 'location': destination}, 'weather')
+                self.emit('tool_cached', {'tool': 'weather', 'location': destination}, node)
                 return deepcopy(self.weather_cache[key])
-            result = await self._fetch_weather(destination, start, end)
+            result = await self._fetch_weather(destination, start, end, node=node)
             self.weather_cache[key] = result
             if result['source_ids']:
                 self.emit('tool_completed', {'tool': 'weather', 'count': len(result['days']),
-                          'sources': [s.model_dump(mode='json') for s in self.sources if s.id in result['source_ids']]}, 'weather')
+                          'sources': [s.model_dump(mode='json') for s in self.sources if s.id in result['source_ids']]}, node)
             return deepcopy(result)
 
-    async def _fetch_weather(self, destination, start, end):
-        node = 'weather'
+    async def _fetch_weather(self, destination, start, end, node: str = 'weather'):
         self.emit('tool_started', {'tool': 'weather', 'location': destination}, node)
         try:
             r = await self.client.get('https://geocoding-api.open-meteo.com/v1/search',

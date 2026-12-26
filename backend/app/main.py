@@ -127,6 +127,7 @@ def create_app(settings: Settings | None = None):
     app = FastAPI(title='行迹 · 协作旅行工作台', version='1.0.0', lifespan=lifespan, root_path=settings.root_path,
                   docs_url='/api/docs', openapi_url='/api/openapi.json', redoc_url=None)
     app.state.store, app.state.service, app.state.settings = store, service, settings
+    app.state.observability = service.observability
 
     limiter = app.state.rate_limiter = RateLimiter()
     guard = app.state.sse_guard = SSEGuard()
