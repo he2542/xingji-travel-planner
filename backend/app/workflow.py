@@ -7,6 +7,7 @@ from datetime import timedelta
 from typing import TypedDict, Annotated
 from langgraph.graph import StateGraph, START, END
 from .models import TravelRequest, Note, PlanResult, DayPlan, Activity, validate_plan, now
+from .observability import Observability
 from .providers import Providers, ProviderError
 from .tools import ToolRegistry
 from .context import (build_advisor_context, build_budget_context,
@@ -43,15 +44,18 @@ class State(TypedDict, total=False):
 
 
 class Workflow:
-    def __init__(self, task_id, request: TravelRequest, store, settings, compress_context: bool = True):
+    def __init__(self, task_id, request: TravelRequest, store, settings, compress_context: bool = True,
+                 observability=None, user_id=None):
         self.task_id, self.request, self.store, self.settings = task_id, request, store, settings
+        self.observability = Observability() if observability is None else observability
+        self.user_id = user_id
         self.memory = self.store.get_memory(self.task_id)
         self.compress_context = compress_context
         self.attempts = {}
         self.started = time.monotonic()
         self.completed_nodes = set()
         self.checkpoint_state = {'outputs': {}, 'repaired': False, 'checks': 0}
-        self.providers = Providers(settings, request.mode == 'demo', self.emit)
+        self.providers = Providers(settings, request.mode == 'demo', self.emit, observability=self.observability)
         self.tools = ToolRegistry(self.providers)
 
     def emit(self, kind, data, node=None, **kwargs):
@@ -70,7 +74,11 @@ class Workflow:
                 'stats': snapshot['stats']}
 
     async def node(self, name, action, state):
+        as_type = {'brief': 'span', 'weather': 'span', 'validate': 'evaluator'}.get(name, 'agent')
         if name != 'validate' and name in self.completed_nodes:
+            with self.observability.observation(f'node:{name}', as_type=as_type,
+                                                metadata={'skipped': True, 'checkpoint_reused': True}) as obs:
+                obs.update(output={'skipped': True})
             self.emit('node_skipped', {'completed_nodes': sorted(self.completed_nodes)}, name)
             update = {'outputs': {name: deepcopy(self.checkpoint_state['outputs'][name])}}
             if name in ('itinerary', 'repair'):
@@ -83,15 +91,21 @@ class Workflow:
         input_summary = {'destination': self.request.destination, 'date_range': f'{self.request.start_date} — {self.request.end_date}',
                          'group_size': self.request.group_size, 'budget_total': self.request.budget_total,
                          'available_outputs': list(state.get('outputs', {}))}
-        self.emit('node_started', {'label': next(n['label'] for n in NODES if n['id'] == name), 'input': input_summary}, name,
+        label = next(n['label'] for n in NODES if n['id'] == name)
+        self.emit('node_started', {'label': label, 'input': input_summary}, name,
                   node_patch={'status': 'running', 'started_at': now(), 'input': input_summary})
         try:
-            update = await action(state)
-            output = update.get('outputs', {}).get(name, update.get('result', {'errors': update.get('errors', [])}))
-            output = self.providers.clean(output)
-            warnings = output.get('warnings', []) if isinstance(output, dict) else []
-            state_name = 'partial' if warnings or update.get('errors') else 'completed'
-            duration = round(time.monotonic() - start, 3)
+            with self.observability.observation(
+                f'node:{name}', as_type=as_type, input=input_summary,
+                metadata={'node': name, 'label': label, 'attempt': self.attempts[name]},
+            ) as obs:
+                update = await action(state)
+                output = update.get('outputs', {}).get(name, update.get('result', {'errors': update.get('errors', [])}))
+                output = self.providers.clean(output)
+                warnings = output.get('warnings', []) if isinstance(output, dict) else []
+                state_name = 'partial' if warnings or update.get('errors') else 'completed'
+                duration = round(time.monotonic() - start, 3)
+                obs.update(output=output, metadata={'status': state_name, 'duration': duration})
             # Merge into the shared snapshot: advisor/weather receive sibling-free graph states.
             self.checkpoint_state.update({k: deepcopy(v) for k, v in update.items() if k != 'outputs'})
             self.checkpoint_state['outputs'].update(deepcopy(update.get('outputs', {})))
@@ -244,15 +258,29 @@ class Workflow:
         return graph.compile()
 
     async def run(self):
-        checkpoint = self.store.get_checkpoint(self.task_id)
-        if checkpoint:
-            self.providers.restore_snapshot({**checkpoint['tool_cache'], 'sources': checkpoint['sources'],
-                                             'stats': checkpoint['stats']})
-            self.checkpoint_state.update(deepcopy(checkpoint['state']))
-            self.completed_nodes = set(checkpoint['completed_nodes'])
-            self.emit('task_resumed', {'completed_nodes': sorted(self.completed_nodes)})
-        self.emit('task_started', {'status': 'running'}, status='running')
         try:
+            checkpoint = self.store.get_checkpoint(self.task_id)
+            with self.observability.trace(
+                'xingji.travel_workflow', user_id=self.user_id, session_id=self.task_id,
+                tags=[f'mode:{self.request.mode}', f'memory:v{self.memory.version}'],
+                metadata={'destination': self.request.destination, 'group_size': self.request.group_size,
+                          'budget_total': self.request.budget_total, 'resumed': bool(checkpoint)},
+                input=self.request.model_dump(mode='json') if self.observability.enabled else None,
+            ) as trace_handle:
+                await self._run(checkpoint, trace_handle)
+        finally:
+            self.observability.flush()
+            await self.providers.close()
+
+    async def _run(self, checkpoint, trace_handle):
+        try:
+            if checkpoint:
+                self.providers.restore_snapshot({**checkpoint['tool_cache'], 'sources': checkpoint['sources'],
+                                                 'stats': checkpoint['stats']})
+                self.checkpoint_state.update(deepcopy(checkpoint['state']))
+                self.completed_nodes = set(checkpoint['completed_nodes'])
+                self.emit('task_resumed', {'completed_nodes': sorted(self.completed_nodes)})
+            self.emit('task_started', {'status': 'running'}, status='running')
             async with asyncio.timeout(self.settings.task_timeout):
                 final = await self.graph().ainvoke(deepcopy(self.checkpoint_state), {'recursion_limit': 20, 'max_concurrency': 2})
                 if final['errors']:
@@ -261,22 +289,27 @@ class Workflow:
                 result = PlanResult.model_validate(final['result'])
                 result.warnings = list(dict.fromkeys(result.warnings + warnings))
                 status = 'partial' if self.request.mode == 'live' and warnings else 'completed'
+                final_stats = {**self.providers.stats(), 'duration': round(time.monotonic()-self.started, 3)}
                 self.emit('task_completed', {'status': status, 'warnings': result.warnings}, status=status,
                           result=self.providers.clean(result.model_dump(mode='json')),
                           sources=self.providers.clean([s.model_dump(mode='json') for s in self.providers.sources]),
-                          stats={**self.providers.stats(), 'duration': round(time.monotonic()-self.started, 3)})
+                          stats=final_stats)
+                trace_handle.update(output={'status': status, 'total_cost': result.total_cost, 'days': len(result.days),
+                                            'warnings_count': len(result.warnings)}, metadata={'stats': final_stats})
         except asyncio.CancelledError:
-            if not self.store.get_checkpoint(self.task_id):
-                self.fail('服务停止导致任务中断，可手动重试')
+            # 保留可恢复任务的检查点，仅标记本次执行中断。
+            self.fail('服务停止导致任务中断，可手动重试', trace_handle, interrupted=True)
             raise
         except TimeoutError:
-            self.fail('任务执行达到总时限，已停止等待；可手动重试')
+            self.fail('任务执行达到总时限，已停止等待；可手动重试', trace_handle)
         except Exception as e:
-            self.fail(str(e) if isinstance(e, ProviderError) else '任务执行异常，请重试或检查服务日志')
-        finally:
-            await self.providers.close()
+            self.fail(str(e) if isinstance(e, ProviderError) else '任务执行异常，请重试或检查服务日志', trace_handle)
 
-    def fail(self, message):
+    def fail(self, message, trace_handle=None, interrupted=False):
+        if trace_handle is not None:
+            trace_handle.update(level='ERROR', status_message=message, output={'status': 'failed', 'error': message})
+        if interrupted and self.store.get_checkpoint(self.task_id):
+            return
         self.emit('task_failed', {'status': 'failed', 'error': message}, status='failed', error=message,
                   sources=self.providers.clean([s.model_dump(mode='json') for s in self.providers.sources]),
                   stats={**self.providers.stats(), 'duration': round(time.monotonic()-self.started, 3)})

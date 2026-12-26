@@ -1,20 +1,31 @@
+import asyncio
+import json
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date
 from decimal import Decimal
 from itertools import product
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from app.config import Settings
+from app.main import create_app
+from app.models import TravelRequest
 from app.observability import ObservationHandle, Observability
 from app.providers import Providers
+from app.service import TaskService
+from app.storage import Store
+from app.workflow import Workflow
 
 
 class FakeClient:
     def __init__(self, fail=None):
         self.fail = fail
         self.events = []
+        self.spans = []
+        self.current = ContextVar('current', default=None)
 
     def record(self, action, **fields):
         self.events.append((action, fields))
@@ -31,20 +42,27 @@ class FakeClient:
 
     def start_as_current_observation(self, **fields):
         self.record('start', **fields)
-        return self.scope(fields['name'])
+        return self.scope(fields)
 
     @contextmanager
-    def scope(self, name):
+    def scope(self, fields):
+        name = fields['name']
         self.record('enter', name=name)
+        # 并行节点分别继承父级上下文，不能按全局事件顺序推断嵌套。
+        span = dict(fields, parent=self.current.get(), updates=[])
+        self.spans.append(span)
+        token = self.current.set(span)
         try:
             yield self
         except Exception:
             self.record('raw_exception')
             raise
         finally:
+            self.current.reset(token)
             self.record('exit', name=name)
 
     def update(self, **fields):
+        self.current.get()['updates'].append(fields)
         self.record('update', **fields)
 
     def score_current_trace(self, **fields):
@@ -246,3 +264,154 @@ def test_sdk_failure_isolated(client, action, caplog):
     assert actions.count('score') == 1
     assert any(r.name == 'app.observability' and r.levelname == 'WARNING' for r in caplog.records)
     assert 'sdk-private-key' not in caplog.text
+
+
+WEATHER = {'destination': '杭州', 'start_date': '2026-12-10', 'end_date': '2026-12-11'}
+TRACE = 'xingji.travel_workflow'
+
+
+@pytest.fixture
+def offline(tmp_path, settings, monkeypatch):
+    settings.database_path = str(tmp_path / 'observations.sqlite3')
+    settings.openai_base_url = 'https://model.test/v1'
+    responses = []
+
+    def respond(request):
+        if request.url.host == 'geocoding-api.open-meteo.com':
+            return httpx.Response(200, json={'results': [{'latitude': 30, 'longitude': 120}]})
+        if request.url.host == 'api.open-meteo.com':
+            return httpx.Response(200, json={'daily': {'time': ['2026-12-10', '2026-12-11']}})
+        assert request.url.host == 'model.test'
+        reply = responses.pop(0)
+        if isinstance(reply, int):
+            return httpx.Response(reply)
+        return httpx.Response(200, json={'choices': [{'message': reply}],
+                                         'usage': {'prompt_tokens': 10, 'completion_tokens': 5}})
+
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw: client_class(transport=httpx.MockTransport(respond), **kw))
+    return responses
+
+
+@pytest.fixture
+async def live(offline, settings, client):
+    store = Store(settings.database_path)
+    task = store.create(TravelRequest(**WEATHER, mode='live'), 'live', 10)
+    workflow = Workflow(task.id, task.request, store, settings, observability=Observability(client))
+    yield workflow
+    await workflow.providers.close()
+
+
+async def test_demo_trace_with_task_owner(offline, settings, client):
+    store = Store(settings.database_path)
+    user_id = store.create_user('user@example.com', 'hash', '用户')['id']
+    service = TaskService(store, settings, Observability(client))
+    task = service.create(TravelRequest(**WEATHER), 'demo', user_id=user_id)
+    await service.start()
+    try:
+        async with asyncio.timeout(5):
+            while ('flush', {}) not in client.events:
+                await asyncio.sleep(.01)
+        saved = store.get(task.id)
+        assert saved.status == 'completed'
+        assert client.events[0] == ('propagate', dict(trace_name=TRACE, user_id=user_id, session_id=task.id,
+            tags=['mode:demo', 'memory:v0'], metadata=dict(destination='杭州', group_size=2, budget_total=3000, resumed=False)))
+        root, *nodes = client.spans
+        assert root['name'] == TRACE and root['input'] == task.request.model_dump(mode='json')
+        assert root['updates'] == [dict(output=dict(status='completed', total_cost=saved.result.total_cost,
+            days=2, warnings_count=len(saved.result.warnings)), metadata={'stats': saved.stats})]
+        assert len(nodes) == 6 and all(n['parent'] is root for n in nodes)
+        assert {n['name']: n['as_type'] for n in nodes} == {
+            'node:brief': 'span', 'node:advisor': 'agent', 'node:weather': 'span',
+            'node:budget': 'agent', 'node:itinerary': 'agent', 'node:validate': 'evaluator'}
+        assert client.events[-3:] == [('exit', {'name': TRACE}), ('detach', {}), ('flush', {})]
+    finally:
+        await service.stop()
+
+
+async def test_live_generation_and_tool_parent(live, offline, client):
+    call = {'id': 'w', 'type': 'function', 'function': {
+        'name': 'get_weather_forecast', 'arguments': json.dumps(WEATHER)}}
+    note = {'role': 'assistant', 'content': json.dumps({'summary': '完成'})}
+    offline.extend([429, {'role': 'assistant', 'tool_calls': [call]}, note, note,
+                    {'role': 'assistant', 'content': live.demo_plan().model_dump_json()}])
+    await live.run()
+    assert live.store.get(live.task_id).status == 'partial'
+    advisor, = [s for s in client.spans if s['name'] == 'node:advisor']
+    retry, first, tool, last = [s for s in client.spans if s['parent'] is advisor]
+    assert retry['updates'][0]['level'] == 'ERROR'
+    assert [s['metadata']['attempt'] for s in (retry, first, last)] == [1, 2, 1]
+    for generation in (first, last):
+        assert generation['name'] == 'llm:advisor' and generation['as_type'] == 'generation'
+        assert generation['updates'][0]['usage_details'] == {'input': 10, 'output': 5}
+    assert tool['name'] == 'tool:get_weather_forecast' and tool['as_type'] == 'tool'
+    assert tool['metadata'] == {'node': 'advisor', 'call_index': 0}
+    assert tool['updates'][0]['output']['ok'] and last['input'][-1]['role'] == 'tool'
+
+
+async def test_weather_events_belong_to_advisor(live):
+    for _ in range(2):
+        await live.tools.execute('get_weather_forecast', WEATHER, node='advisor')
+    events = [e for e in live.store.events(live.task_id) if e['type'].startswith('tool_')]
+    assert [e['type'] for e in events if e['data']['tool'] == 'weather'] == [
+        'tool_started', 'tool_completed', 'tool_cached']
+    assert {e['node_id'] for e in events} == {'advisor'}
+
+
+async def test_weather_error_and_tool_rejections(live, client, monkeypatch):
+    execute = live.tools.execute
+    monkeypatch.setattr(live.providers.client, 'get', AsyncMock(side_effect=httpx.ConnectError('离线')))
+    await execute('get_weather_forecast', WEATHER, node='advisor')
+    error, = [e for e in live.store.events(live.task_id) if e['type'] == 'tool_error']
+    assert error['node_id'] == 'advisor'
+    monkeypatch.setattr(live.providers, 'weather', AsyncMock(side_effect=TimeoutError))
+    for name, args, limit, code, level in [
+        ('unknown', {}, 6, 'unknown_tool', 'WARNING'),
+        ('get_weather_forecast', {}, 6, 'invalid_arguments', 'WARNING'),
+        ('get_weather_forecast', WEATHER, 0, 'quota_exceeded', 'WARNING'),
+        ('get_weather_forecast', WEATHER, 6, 'timeout', 'ERROR'),
+    ]:
+        result = await execute(name, args, node='advisor', max_tool_calls=limit)
+        assert result['error_code'] == code
+        assert client.spans[-1]['updates'] == [dict(output=result, level=level, status_message=result['message'])]
+
+
+async def test_failed_trace_and_checkpoint_reuse(live, offline, client):
+    offline.append(401)
+    await live.run()
+    failed = live.store.get(live.task_id)
+    assert failed.status == 'failed' and '认证失败' in failed.error
+    generation, = [s for s in client.spans if s['name'] == 'llm:advisor']
+    assert generation['updates'] == [dict(level='ERROR', status_message=failed.error)]
+    assert client.spans[0]['updates'] == [dict(level='ERROR', status_message=failed.error,
+                                               output={'status': 'failed', 'error': failed.error})]
+    assert client.events[-1] == ('flush', {})
+    task = live.store.resume(live.task_id)
+    client.spans.clear()
+    note = {'content': json.dumps({'summary': '完成'})}
+    offline.extend([note, note, {'content': live.demo_plan().model_dump_json()}])
+    await Workflow(task.id, task.request, live.store, live.settings, observability=live.observability).run()
+    assert live.store.get(task.id).status == 'partial'
+    root, brief = client.spans[:2]
+    assert root['metadata']['resumed'] and brief['name'] == 'node:brief'
+    assert brief['metadata'] == {'skipped': True, 'checkpoint_reused': True}
+    assert brief['updates'] == [{'output': {'skipped': True}}]
+
+
+@pytest.mark.parametrize('owned', [True, False])
+async def test_service_observability_lifecycle(offline, settings, client, monkeypatch, owned):
+    obs = Observability(client)
+    factory = Mock(return_value=obs)
+    monkeypatch.setattr(Observability, 'from_settings', factory)
+    if owned:
+        app = create_app(settings)
+        service = app.state.service
+        assert app.state.observability is service.observability is obs
+        factory.assert_called_once_with(settings)
+    else:
+        service = TaskService(Store(settings.database_path), settings, observability=obs)
+        factory.assert_not_called()
+    await service.start()
+    await service.stop()
+    assert service.runner.done()
+    assert client.events == [('shutdown' if owned else 'flush', {})]

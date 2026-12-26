@@ -2,12 +2,15 @@ import asyncio
 from .workflow import Workflow
 from .memory import extract_changes, merge_correction, affected_nodes
 from .models import TERMINAL
+from .observability import Observability
 from .storage import CorrectionConflict
 
 
 class TaskService:
-    def __init__(self, store, settings):
+    def __init__(self, store, settings, observability=None):
         self.store, self.settings = store, settings
+        self._owns_observability = observability is None
+        self.observability = Observability.from_settings(settings) if self._owns_observability else observability
         self.wake = asyncio.Event()
         self.runner = None
 
@@ -16,20 +19,33 @@ class TaskService:
         self.runner = asyncio.create_task(self.loop())
 
     async def stop(self):
-        if self.runner:
-            self.runner.cancel()
-            try:
+        try:
+            if self.runner:
+                self.runner.cancel()
                 await self.runner
-            except asyncio.CancelledError:
-                pass
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self._owns_observability:
+                self.observability.shutdown()
+            else:
+                self.observability.flush()
 
     async def loop(self):
         while True:
             self.wake.clear()
             task_id = self.store.next_queued()
             if task_id:
-                task = self.store.get(task_id)
-                await Workflow(task_id, task.request, self.store, self.settings).run()
+                user_id = None
+                if self.observability.enabled:
+                    # 从同一行读取任务归属，保持对外 TaskView 不变。
+                    with self.store.connection() as db:
+                        row = self.store._owned_row(db, task_id, None)
+                        task, user_id = self.store.decode(row), row['user_id']
+                else:
+                    task = self.store.get(task_id)
+                await Workflow(task_id, task.request, self.store, self.settings,
+                               observability=self.observability, user_id=user_id).run()
             else:
                 await self.wake.wait()
 
