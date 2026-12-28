@@ -1,0 +1,70 @@
+version: "1.0"
+# 任一硬错误、valid 为假或状态非 completed/partial（如 failed）时，所有维度和总分均为零。
+# verifier_code 记录 V2 与量表命名不同的原始错误码，两种名称都触发否决。
+veto_rules:
+  - code: DATE_MISMATCH
+    verifier_code: DATE_COVERAGE
+    name: 日期覆盖错误
+    veto: true
+    description: 行程未按顺序完整覆盖出行日期，无法按期执行，计零分。
+  - code: TIME_OVERLAP
+    name: 时间冲突
+    veto: true
+    description: 活动重叠或结束时间不晚于开始时间，无法按计划执行，计零分。
+  - code: UNKNOWN_SOURCE
+    name: 来源未知
+    veto: true
+    description: 引用的来源不存在，相关活动依据无法核验，计零分。
+  - code: EMPTY_SOURCES
+    name: 缺少引用
+    veto: true
+    description: 已有检索资料却无活动引用已知检索来源，行程缺乏证据，计零分。
+  - code: DAILY_COST_MISMATCH
+    verifier_code: DAY_COST_MISMATCH
+    name: 单日费用不符
+    veto: true
+    description: 单日小计与活动费用之和超出允许误差，当日开销不可信，计零分。
+  - code: TOTAL_COST_MISMATCH
+    name: 总费用不符
+    veto: true
+    description: 总额与各日费用之和超出允许误差，全程开销不可信，计零分。
+  - code: BUDGET_EXCEEDED
+    name: 超出预算
+    veto: true
+    description: 全体出行总额超出用户给定上限，违反预算要求，计零分。
+  - code: MEMORY_CONSTRAINT_VIOLATION
+    name: 违反用户约束
+    veto: true
+    description: 活动违背指定日期的室内要求或包含用户明确要求避开的内容，计零分。
+  - code: DUPLICATE_POI
+    name: 景点重复
+    veto: true
+    description: 同一景点被重复安排，挤占其他游览时间，计零分。
+  - code: SOURCE_PRICE_CONFLICT
+    name: 票价冲突
+    veto: true
+    description: 活动标注免费却引用明确收费的来源，导致费用低估，计零分。
+
+trajectory_dimensions:
+  outcome_valid:
+    description: 有效且状态为 completed 或 partial（仅含非致命外部工具告警），未触发任何否决项。
+    points: 40
+  first_pass_clean:
+    description: 未触发 repair 得满分，PlanPatch 局部修复次之，全量修订最低。
+    no_repair: 20
+    patch: 10
+    full: 5
+  call_efficiency:
+    description: 按模型调用次数分档。
+    at_most_5: 20
+    exactly_6: 12
+    at_least_7: 0
+  deterministic_self_sufficiency:
+    description: 未依赖 L1 本地修正得满分，触发 deterministic_fixed 则扣分。
+    independent: 10
+    fixed: 4
+  plan_richness:
+    description: 按活动总数除以行程天数分档。
+    at_least_2: 10
+    at_least_1: 5
+    below_1: 0
