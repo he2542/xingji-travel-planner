@@ -224,6 +224,32 @@ async def test_unknown_usage_stops_dispatch(options, monkeypatch):
     assert '用量缺失' in report['markdown']
 
 
+async def test_transient_retry_preserves_observed_usage(options, monkeypatch):
+    seen = 0
+    original = benchmark.offline_transport
+
+    def flaky(city, model, repeat):
+        base = original(city, model, repeat)
+
+        def handler(request):
+            nonlocal seen
+            seen += 1
+            if seen == 1:
+                return httpx.Response(429, json={'error': 'rate_limit'})
+            return base.handle_request(request)
+
+        return httpx.MockTransport(handler)
+
+    monkeypatch.setattr(benchmark, 'offline_transport', flaky)
+    report = await benchmark.run_model_benchmark(
+        **options, limit=1, repeats=1, models=['offline-strong'], budget_cap=1)
+    assert not report['budget_stopped']
+    row = report['results'][0]
+    assert row['valid'] and row['usage_partial'] is True
+    assert row['input_tokens'] == 300 and row['output_tokens'] == 150
+    assert row['cost_cny'] == pytest.approx(.00054)
+
+
 async def test_failed_node_and_error_redaction(options, monkeypatch):
     monkeypatch.setattr(Providers, 'model', AsyncMock(side_effect=ProviderError(SECRETS[0])))
     report = await benchmark.run_model_benchmark(**options, limit=1, repeats=1, models=['offline-fast'])

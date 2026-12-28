@@ -199,6 +199,12 @@ async def run_one(settings, obs, case_id, model, repeat, run_id, offline, snapsh
     issues = verify_plan(plan, trip, provider.sources, flow.memory, v2_rules=True) if plan else []
     codes = sorted({v.code for v in issues if v.severity == 'error'})
     stats = provider.stats()
+    usage_partial = False
+    if (stats['input_tokens'] is None or stats['output_tokens'] is None) and (
+            provider.input_tokens > 0 or provider.output_tokens > 0):
+        # 瞬时网络重试后将已成功调用的观测 Token 保留，避免单次抖动中断整批预算统计。
+        stats = {**stats, 'input_tokens': provider.input_tokens, 'output_tokens': provider.output_tokens}
+        usage_partial = True
     # saved.nodes 只保留最后一次校验，按事件累计多次校验的耗时。
     durations = Counter()
     for event in store.events(task.id):
@@ -213,7 +219,7 @@ async def run_one(settings, obs, case_id, model, repeat, run_id, offline, snapsh
         'self_reported_valid': saved.result is not None, 'violation_codes': codes,
         'repair_triggered': 'repair' in flow.attempts, 'deterministic_fixed': bool(flow.deterministic_fixes),
         'patch_repair_used': flow.patch_repair_used, 'duration_sec': duration, 'node_durations': dict(durations),
-        **stats, 'cost_cny': run_cost(stats, price),
+        **stats, 'usage_partial': usage_partial, 'cost_cny': run_cost(stats, price),
         'plan_summary': {'summary': plan.summary[:200], 'days': len(plan.days), 'total_cost': plan.total_cost,
                          'day_titles': [d.title for d in plan.days],
                          'activity_count': sum(len(d.activities) for d in plan.days)} if plan else None,
